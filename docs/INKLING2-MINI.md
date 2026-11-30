@@ -113,7 +113,7 @@ Key settings in `env` and `args`:
 | `IK2_DRAFT_CTX=65536` | Caps the drafter's global layer cache to the last 65,536 positions (default: full context). |
 | `--ablate FILE`, `--ablate-default on\|off`, `--ablate-scale F`, `--ablate-layer N` | Loads a refusal-direction GGUF (`controlvector` or per-visit multi-direction bank in `ik2_ablate.hpp`). `--ablate-default off` with `"ablate": {"file": ..., "default": true}` in the config enables ablation by default for server requests while letting `"ablate": false` turn it off per request; `--ablate-default on` also keeps ablation on for standalone `maya-ik2` / `--bench` runs. |
 
-**Concurrent requests (`--parallel N`).** Passing `--parallel N` (`2` to `8`, single GPU, non-managed KV) in `args` serves up to `N` requests at once over a shared paged global KV pool (256-token pages). When 1 slot is decoding, `--draft` still speculates on that slot; when 2+ decode together, they share a batched CUDA graph per batch size.
+**Concurrent requests (`--parallel N`).** Passing `--parallel N` (`2` to `8`, single GPU, non-managed KV) in `args` serves up to `N` requests at once over a shared paged global KV pool (256-token pages). Drafting is off with `--parallel` (a drafter's state is one conversation's; the engine prints a NOTE and decodes plain, one slot or many); `IK2_KV_GROW`'s draft phase is a single conversation's too and stays off with it.
 
 **Keeping conversations in host RAM (`IK2_SESSION_CACHE_GB`).** On `--parallel 1`, `IK2_SESSION_CACHE_GB=N` (replacing the older `IK2_SLOT_KEEP` alias) parks displaced conversations (at least `IK2_SESSION_CACHE_MIN`, default `1024` tokens) in host RAM so interleaved agent calls restore without re-prefilling.
 

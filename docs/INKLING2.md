@@ -416,6 +416,27 @@ drafting rounds against its plain tokens at the depth the answer is at, and wher
 second the answer goes on in plain tokens, with a rare look again (`IK2_DRAFT_GATE=0`: without). Only the speed
 changes: the tokens are the same with drafting or without.
 
+**The drafter's give-up, and its room given to the cache (`IK2_KV_GROW`, v1.1.85).** On a card whose VRAM holds
+either the drafter beside the model or the full context's K / V cache, not both, a long context with `--draft` used
+to be plain decoding from the start (the drafter left out with a NOTE). With `IK2_KV_GROW=1` (single-slot `--serve`,
+one GPU) the start plans the draft phase instead: the K / V rows of every full visit allocated at
+`IK2_DRAFT_KV_CAP` positions (default 165,888) - the drafter fits beside the model exactly as at that context -
+while `READY` and the admission still name the full `--max-context` (`INFO kv_phase=1 kv_cap=... kv_target=...`).
+The drafter then goes when it stops paying: after `IK2_DRAFT_GIVEUP` (default 3) probe windows that lost in a row -
+the controller's own looks, only the model drafter's, a window that wins taking the run back to zero - or at once,
+at a request boundary, where the next request would cross the rows the phase holds. Its VRAM (weights, context
+rows, taps, the verify window's records and staging) is freed, the prompt lookup goes with it (its windows run on
+the same records), and the K / V rows are grown to the full context: the session's rows `[0, pos)` copied into new
+arrays, the token / window CUDA graphs recaptured on their next use, the KV-lent experts re-placed from the next
+request on - the same session then runs on to the full context, plain, at the plain decoding's speed. One way: the
+drafter is never reloaded this session (`NOTE maya-ik2: drafter unloaded (X GiB freed, reason=probes|context)`,
+`INFO draft_state=unloaded kv_cap=... vram_free=...`, the server's `/health` carries them). Off (the default) the
+plan is as before: the rows the context's, the drafter left out where it does not fit. One RTX 4060 Ti 16 GB,
+Inkling-2-Mini GSQ-RCO IQ3_S, `--max-context 225280`, `IK2_KV=fp8`, DSpark Q8_0, `IK2_DRAFT_CTX=16384`: the draft
+phase at 165,888 rows decodes a 162K-deep session at 46.6 tok/s (as at that context without the feature, the
+drafter's own speedup), and after the hand-off the same session runs to 224,928 positions at the plain 32.6 - one
+start, one plan, the drafter's speed where it pays and its room where the context needs it.
+
 Whether a window pays depends on the text: the drafts are taken 1.8 tokens a step in prose, 3 in new code, 4.3 in a
 document's edit. A controller decides each step (`SpecCtl`): a window of B's expected tokens - the recent share of
 the drafts kept at each draft position, each given the one before it (`IK2_DRAFT_POLICY=geo`: one acceptance a,
@@ -480,8 +501,9 @@ hold are pinned (Linux and Windows - Windows maps each pinned run at a device ad
 finds an expert through a table of them): the tier is planned on the card's free VRAM first, copied in from the mapped files, then
 the rest read and pinned - an 8 GB card's tier is 2.6 GiB of RAM the PC does not need (12.1 GiB pinned; 12 GB card
 ~8 GiB, 16 GB ~4 GiB). `IK2_PIN_ALL=1` pins every expert. The PC needs the model in RAM and VRAM together (about
-13 GB of RAM with an 8 GB card at its default 32K context, more at longer ones; no SSD tier): the setup refuses less in one line. Drafting stays off on
-the offload path (its window runs only where every expert is in VRAM; a NOTE says so).
+13 GB of RAM with an 8 GB card at its default 32K context, more at longer ones; no SSD tier): the setup refuses less in one line. Drafting runs on the offload path in the token path's mode A (the resident kernels over the tier's bytes,
+above); where the whole context's K / V rows leave the drafter no room beside the tier, `IK2_KV_GROW=1` plans the
+draft phase's smaller rows first and hands them over when the drafter goes ("The drafter's give-up", above).
 
 **Which experts the tier holds (v1.1.83).** Layers 6 .. 17 run three times a token on the same weights, so one VRAM
 copy of their experts serves 36 of the 48 layer visits. Filling the tier by picks a byte (v1.1.82) left a few experts

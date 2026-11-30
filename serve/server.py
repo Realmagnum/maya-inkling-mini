@@ -1181,9 +1181,7 @@ class StrataEngine:
             if line.startswith("NOTE "):
                 print("[maya] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                self._parse_info(line)
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
                 if part:
@@ -1327,6 +1325,9 @@ class StrataEngine:
             return True
         if line.startswith("NOTE "):
             print("[maya] " + line[5:].strip(), flush=True)
+            return True
+        if line.startswith("INFO "):
+            self._parse_info(line)
             return True
         return False
 
@@ -1526,6 +1527,14 @@ class StrataEngine:
                 except (ValueError, IndexError):
                     pass
         self.dp = st
+
+    def _parse_info(self, line):
+        """INFO key=value ... after the start (maya-ik2: IK2_KV_GROW's hand-off - the draft phase's K / V rows, the
+        drafter unloaded at runtime, both said as they happen): into self.info, as the start's own INFO lines."""
+        for kv in line.split()[1:]:
+            k, _, v = kv.partition("=")
+            if k:
+                self.info[k] = int(v) if v.lstrip("-").isdigit() else v
 
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
@@ -1807,6 +1816,8 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                elif line.startswith("INFO "):                # IK2_KV_GROW's hand-off, as it happens
+                    self._parse_info(line)
                 elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
                     self._parse_dp(line)
                 elif line.startswith("DONE"):
@@ -7048,6 +7059,12 @@ def make_handler(svc: Service):
                                  # MiniMax's engine-run towers read pictures only
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
+                                 # maya-ik2's IK2_KV_GROW (the drafter's room handed to the K / V cache): what the
+                                 # cache holds now, what the drafter is doing - the engine's INFO lines as they
+                                 # happened, absent where the feature is not this start's
+                                 **{k: svc.engine.info[k] for k in
+                                    ("draft_state", "kv_cap", "kv_target", "vram_free", "unload_reason",
+                                     "failed_probes") if k in svc.engine.info},
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),

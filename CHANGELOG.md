@@ -4,6 +4,14 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.85 - 2026-11-30
+
+Inkling-2-Mini on 8-16 GB cards: a long context runs with the drafter where it used to be plain decoding, the drafter's room handed to the K / V cache when it stops paying. Opt-in (`IK2_KV_GROW=1`), single-slot `--serve`.
+
+- **Inkling 2 Mini: the draft phase and its hand-off (`IK2_KV_GROW`, opt-in).** On a card that holds either the drafter beside the model or the full context's K / V cache, a context past the drafter's room used to start plain (`the drafter left out`). With `IK2_KV_GROW=1` the start plans the K / V rows at `IK2_DRAFT_KV_CAP` positions (default 165,888) - the drafter fits beside the model as at that context - while `READY` still names the full `--max-context`. The drafter goes when it stops paying: after `IK2_DRAFT_GIVEUP` (default 3) probe windows that lost in a row, or at once where a request would cross the phase's rows - and its VRAM is handed to the cache, the rows grown to the full context, the same session running on at the plain decoding's speed. One way, no reload; the token / window CUDA graphs are recaptured on their next use; the prompt lookup goes with the drafter. The engine says it as it happens (`NOTE maya-ik2: drafter unloaded (X GiB freed, reason=probes|context)`, `INFO draft_state=... kv_cap=... vram_free=...`, `/health` carries both; `tools/ik2_check_unload.py` runs the whole hand-off against a model). Measured on an RTX 4060 Ti 16 GB, Inkling-2-Mini GSQ-RCO IQ3_S, `--max-context 225280`, `IK2_KV=fp8`, DSpark Q8_0: the draft phase decodes a 162K-deep session at 46.6 tok/s, and after the hand-off the same session runs to 224,928 positions at the plain 32.6 tok/s - one start, both numbers as without the feature at their own contexts.
+- **Inkling 2 Mini: 128 MiB back on every FP8 flash start.** The prefill attention's FP16 staging of FP8 cache rows (`W.kv_k16/v16`, 32,768 rows) was allocated at load although the flash attention reads the FP8 rows themselves - only the cuBLAS fallback path (IK2_FLASH=0, or a Turing flash with an FP8 cache) stages them. It is taken as that path first runs, and a flash start keeps the room (the drafter's hand-off grows the K / V rows into it on a 16 GB card).
+- **Docs: the stale `--parallel` speculation claim** in docs/INKLING2-MINI.md is gone - drafting is off with `--parallel` (one slot or many, as the engine does), and docs/INKLING2.md's offload-path note says drafting runs there in mode A.
+
 ## v1.1.84 - 2026-11-28
 
 Hy4-Flash decodes about 9% faster and Ling-3.2-air keeps its decode speed deep into long contexts, both with the same answers; and 15 community changes for Hy4-Flash, Inkling 2 Mini, GLM-5.3 and DeepSeek.
