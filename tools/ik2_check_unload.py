@@ -245,7 +245,8 @@ def main():
     ap.add_argument("--draft", required=True)
     ap.add_argument("--tokenizer", required=True, help="the HF pack's tokenizer directory")
     ap.add_argument("--max-context", type=int, default=225280)
-    ap.add_argument("--kv-cap", type=int, default=165888, help="IK2_DRAFT_KV_CAP, the draft phase")
+    ap.add_argument("--kv-cap", type=int, default=165888,
+                    help="IK2_DRAFT_KV_CAP, the draft phase; 0: the engine's own figure (as many as fit)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--phase", choices=["full", "smoke"], default="full")
     ap.add_argument("--short-tok-s", type=int, default=100)
@@ -261,6 +262,8 @@ def main():
     env = dict(os.environ)
     env.update({"IK2_KV": "fp8", "IK2_DRAFT_CTX": "16384", "IK2_KV_GROW": "1",
                 "IK2_DRAFT_UNLOAD_LOG": "1"})
+    if a.kv_cap > 0:
+        env["IK2_DRAFT_KV_CAP"] = str(a.kv_cap)   # (else the engine sizes the phase itself)
     cmd = [a.exe, "--model", a.model, "--max-context", str(a.max_context), "--drafting", "on",
            "--draft", a.draft, "--chunk", "512", "--serve"]
     print(f"[check] starting: {' '.join(cmd)}", flush=True)
@@ -288,8 +291,12 @@ def main():
     ck.want("drafting:" in all_lines and "the drafter" in all_lines, "the drafter planned",
             next((l for l in eng.seen if l.startswith("drafting:")), None))
     ck.want(info.get("kv_phase") == "1", "the draft phase planned", info.get("kv_phase"))
-    ck.want(int(info.get("kv_cap", -1)) == a.kv_cap, "the draft phase's rows",
-            info.get("kv_cap"))
+    if a.kv_cap > 0:
+        ck.want(int(info.get("kv_cap", -1)) == a.kv_cap, "the draft phase's rows", info.get("kv_cap"))
+    else:   # (the engine's own figure: any model, any card - a sane range, not a number)
+        kv_cap_auto = int(info.get("kv_cap", -1))
+        ck.want(16384 <= kv_cap_auto < a.max_context,
+                "the draft phase's rows sized by the engine (auto)", kv_cap_auto)
     ck.want(int(info.get("kv_target", -1)) == a.max_context, "the growth target",
             info.get("kv_target"))
     ck.want(info.get("draft_state") == "active", "the drafter active at the start",

@@ -7537,21 +7537,18 @@ int main(int argc, char** argv) {
     }
     if (n_gpu == 1 && !g_cpu) {
         // IK2_KV_GROW: a long context with the drafter - the K / V rows planned at the draft phase's smaller cap
-        // (IK2_DRAFT_KV_CAP, default 165888) so that the drafter fits beside the model where the whole context's rows
-        // leave it no room, the rows grown to the context once the drafter is unloaded at runtime (or a request crosses
-        // the cap).  Single-slot --serve only: --parallel keeps a conversation's rows in its slot, and the two-GPU
-        // split and the CPU lane are their own plans.  The context itself stays --max-context's everywhere else -
-        // admission, the attention's scratch, READY - so the full context is served as asked.
+        // so that the drafter fits beside the model where the whole context's rows leave it no room, the rows grown
+        // to the context once the drafter is unloaded at runtime (or a request crosses the cap).  The cap:
+        // IK2_DRAFT_KV_CAP by hand, else as many positions as fit beside the drafter on this card, this model and
+        // this quant - measured below from the model's own bytes, so no card or model needs its own number.
+        // Single-slot --serve only: --parallel keeps a conversation's rows in its slot, and the two-GPU split and
+        // the CPU lane are their own plans.  The context itself stays --max-context's everywhere else - admission,
+        // the attention's scratch, READY - so the full context is served as asked.
+        int kv_cap_ask = -1;   // (IK2_DRAFT_KV_CAP: the phase's rows by hand; 0: as many as fit; -1: not this start)
         if (serve && !draft_path.empty() && getenv("IK2_KV_GROW") && std::atoi(getenv("IK2_KV_GROW")) && g_par == 1) {
             const char* ce = getenv("IK2_DRAFT_KV_CAP");
-            const int cap = ce && *ce ? std::max(4096, std::atoi(ce)) : 165888;
-            if (ctx > cap) {
-                g_kv_cap_now = cap;
-                std::printf("NOTE maya-ik2: the draft phase - the K / V cache planned at %d positions (IK2_DRAFT_KV_CAP) "
-                            "of the context's %d, grown to it once the drafter is unloaded (IK2_KV_GROW)\n", cap, ctx);
-            }
+            kv_cap_ask = ce && *ce ? std::atoi(ce) : 0;
         }
-        g_kv_target = g_kv_cap_now < ctx ? ctx : 0;
         size_t exp_b = 0, dense_b = 0, dense_b_q8 = 0, kv_b = 0;
         bool has_non_q8_dense = false;
         auto is_repack_dense = [](const maya::TensorInfo& t) {
@@ -7578,6 +7575,54 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (kv_cap_ask >= 0 && ctx > 16384) {
+            int cap = kv_cap_ask > 0 ? std::max(4096, kv_cap_ask) : 0;
+            if (cap == 0) {
+                // (the phase's rows as many as fit beside the drafter: this model's experts and dense weights as
+                //  they will actually be held - the repack's planar Q8_0 where it fires, which is bigger than the
+                //  Q5_K/Q6_K blocks it replaces - the plan's own reserve and sliding rings, the drafter's need,
+                //  and the head's FP16 copy where the repack that makes the head planar Q8_0 does not fire at the
+                //  cap that comes out.  A position's bytes are the model's own - any card, any quant plans itself)
+                const auto* hw = S.info("output.weight");
+                const int head_rows = hw ? (int) (hw->elements() / c.C) : 201024;
+                size_t per_pos = 0, slide_b = 0;   // (a full visit's K and V a position; the sliding rings, fixed)
+                for (int l = 0; l < c.n_layer; ++l) {
+                    const size_t mult = (size_t) (l >= c.core0 && l < c.core1 ? c.n_pass : 1);
+                    if (c.sliding[l])
+                        slide_b += mult * (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) *
+                                   c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2 * (serve ? g_par : 1);
+                    else
+                        per_pos += mult * c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2;
+                }
+                size_t fr_cap = 0, tot_cap = 0;
+                CU(mem_info(&fr_cap, &tot_cap));
+                const size_t plan_reserve = (size_t) 3 << 29;   // (the plan's own, below)
+                const size_t margin = (size_t) 128 << 20;       // (the load's own check is a little stricter than any figure)
+                const size_t need = draft_room(draft_path, ctx, chunk, c, head_rows);
+                const auto fits_beside = [&](size_t need_b, size_t dense_b_cap) -> size_t {
+                    const size_t fixed = exp_b + dense_b_cap + plan_reserve + slide_b + need_b + margin;
+                    return fr_cap > fixed ? fr_cap - fixed : 0;
+                };
+                int c0 = (int) std::min<size_t>(ctx, fits_beside(need, dense_b) / std::max<size_t>(per_pos, 1));
+                // (the repack that gives the drafter the head as planar Q8_0 - where it fires at c0 the dense
+                //  weights are its (bigger) figures, and the head needs no copy of its own)
+                const bool rp = hw && k::block_values((int) hw->type) && (int) hw->type != k::kQ8_0 && c0 > 0 &&
+                                exp_b + dense_b_q8 + (size_t) c0 * per_pos + slide_b + plan_reserve <= fr_cap;
+                c0 = (int) std::min<size_t>(ctx, fits_beside(need, rp ? dense_b_q8 : dense_b) /
+                                                   std::max<size_t>(per_pos, 1));
+                if (hw && (int) hw->type != k::kQ8_0 && !rp)
+                    c0 = (int) std::min<size_t>(ctx, fits_beside(need + (size_t) head_rows * c.C * 2, dense_b) /
+                                                   std::max<size_t>(per_pos, 1));
+                cap = c0 / 1024 * 1024;
+            }
+            if (cap >= 16384 && ctx > cap) {
+                g_kv_cap_now = cap;
+                std::printf("NOTE maya-ik2: the draft phase - the K / V cache planned at %d positions%s of the "
+                            "context's %d, grown to it once the drafter is unloaded (IK2_KV_GROW)\n", cap,
+                            kv_cap_ask > 0 ? " (IK2_DRAFT_KV_CAP)" : " (as many as fit beside the drafter)", ctx);
+            }
+        }
+        g_kv_target = g_kv_cap_now < ctx ? ctx : 0;
         for (int l = 0; l < c.n_layer; ++l) {
             const size_t cap = c.sliding[l] ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
                                             : (size_t) g_kv_cap_now;   // (IK2_KV_GROW: the draft phase's rows)
