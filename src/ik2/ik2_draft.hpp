@@ -38,6 +38,24 @@ constexpr int kTaps = 8, kBlock = 8;
 Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cudaStream_t s, bool kv8 = false);
 /// Frees everything load() and fold() took on the device (a drafter that does not fit after all).
 void destroy(Drafter* d);
+
+/// The drafter aside in host RAM (the VRAM hand-off's other side): stage_out copies every device buffer out and
+/// frees the device side - the Drafter object itself kept as the host shell - and stage_in gives it all back as
+/// one block with its pointers rebased, the graphs recaptured by the first draft.  The head (set_head_q8's) is
+/// the target's own and is re-pointed by the caller after stage_in.  ~0.7 GiB of pinned host RAM while it sits
+/// aside, ~a tenth of a second each way over PCIe; the pinned block is kept after stage_in and reused by the next
+/// stage_out (a `reuse` argument), so cycles after the first do not re-ask the host for it.
+struct Staged {
+    Drafter* d = nullptr;                  // the host shell: its host state intact, device pointers dangling
+    uint8_t* bytes = nullptr;              // pinned: every device buffer, back to back
+    size_t bytes_n = 0;
+    std::vector<size_t> offs, sizes;      // buffer i: its slice of `bytes`, and its device address when staged
+    std::vector<const uint8_t*> old;
+};
+Staged* stage_out(Drafter* d, Staged* reuse = nullptr);
+Drafter* stage_in(Staged* s, cublasHandle_t blas, cudaStream_t stream);
+/// Frees a staged image not taken back (nothing of it on the device).
+void destroy(Staged* s);
 bool matrices_q8(const Drafter* d);
 bool context_fp8(const Drafter* d);
 /// The rows of the context cache of the layer without a window (IK2_DRAFT_CTX, default ctx).

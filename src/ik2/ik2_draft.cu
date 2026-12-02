@@ -45,17 +45,21 @@ void cb(cublasStatus_t e, const char* what) {
                                                              std::to_string((int) e));
 }
 std::vector<void*>* g_track = nullptr;   // (the drafter being loaded: its allocations, which destroy() frees)
+std::vector<size_t>* g_track_n = nullptr;   // (their bytes beside the pointers: stage_out's image)
 template <class T>
 T* dalloc(size_t n) {
     T* p = nullptr;
-    cu(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)), "cudaMalloc");
-    if (g_track) g_track->push_back(p);
+    const size_t b = std::max<size_t>(1, n) * sizeof(T);
+    cu(cudaMalloc(&p, b), "cudaMalloc");
+    if (g_track) g_track->push_back(p), g_track_n->push_back(b);
     return p;
 }
 struct Track {   // (allocations in this scope: into t, or none - a temporary freed in the scope)
     std::vector<void*>* prev;
-    explicit Track(std::vector<void*>* t) : prev(g_track) { g_track = t; }
-    ~Track() { g_track = prev; }
+    std::vector<size_t>* prev_n;
+    explicit Track(std::vector<void*>* t, std::vector<size_t>* tn)
+        : prev(g_track), prev_n(g_track_n) { g_track = t, g_track_n = tn; }
+    ~Track() { g_track = prev, g_track_n = prev_n; }
 };
 float bf(uint16_t b) {
     const uint32_t u = (uint32_t) b << 16;
@@ -416,6 +420,7 @@ struct Drafter {
     //  measured; 448 is E4M3's largest value - powers of two, so the scaling itself rounds nothing)
     float k_scale = 16.0f, v_scale = 4.0f;
     std::vector<void*> mem;   // its device allocations (destroy)
+    std::vector<size_t> mem_n;   // their bytes beside them (stage_out's image)
     std::vector<DLayer> L;
     float *alpha, *norm, *mask, *mk_dflare, *rnn_b;
     uint16_t *w1, *rnn_w;
@@ -706,7 +711,7 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     if (is_gguf(path)) f.g = std::make_unique<maya::GgufFile>(path);
     else f.st = st_open(path);
     auto* d = new Drafter;
-    Track track(&d->mem);
+    Track track(&d->mem, &d->mem_n);
     d->kv8 = kv8;
     d->C = C, d->ctx = ctx, d->blas = blas, d->s = s;
     d->cap = context_rows(ctx);
@@ -847,7 +852,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
     d->n_rows = n_rows;
     if (getenv("IK2_DRAFT_SHORTLIST") && atoi(getenv("IK2_DRAFT_SHORTLIST"))) {
         const int stride = (n_rows + 31) / 32;
-        Track kept(&d->mem);
+        Track kept(&d->mem, &d->mem_n);
         d->shortlist = dalloc<int>((kBlock - 1) * stride);
         d->shortlist_scores = dalloc<float>(stride);
     }
@@ -856,7 +861,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         // Pre-folded llama.cpp master DSpark GGUF: markov_w2.weight [V][R] and markov_w2.bias [V] already hold
         // (lm_head @ hidden_out) and (lm_head @ hidden_out.bias) - transpose into FP16 [R][n_rows] directly.
         {
-            Track kept(&d->mem);
+            Track kept(&d->mem, &d->mem_n);
             d->fold_w = dalloc<uint16_t>((size_t) R * n_rows);
             d->fold_b = dalloc<uint16_t>(n_rows);
             d->base = dalloc<float>((size_t) (kBlock - 1) * n_rows);
@@ -884,7 +889,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
     for (int c = 0; c < C; ++c)
         for (int r = 0; r < R; ++r) ht[(size_t) r * C + c] = bf(d->hout_w[(size_t) c * R + r]);
     for (int c = 0; c < C; ++c) hb[c] = d->hout_b[c];
-    Track temps(nullptr);   // (the fold's temporaries, freed below)
+    Track temps(nullptr, nullptr);   // (the fold's temporaries, freed below)
     float *dht = dalloc<float>(ht.size()), *dhb = dalloc<float>(hb.size());
     cu(cudaMemcpy(dht, ht.data(), ht.size() * sizeof(float), cudaMemcpyHostToDevice), "fold");
     cu(cudaMemcpy(dhb, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice), "fold");
@@ -893,7 +898,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
     float* dfw = dalloc<float>((size_t) R * chunk);
     float* dfb = dalloc<float>(chunk);
     {
-        Track kept(&d->mem);
+        Track kept(&d->mem, &d->mem_n);
         d->fold_w = dalloc<uint16_t>((size_t) R * n_rows);
         d->fold_b = dalloc<uint16_t>(n_rows);
         d->base = dalloc<float>((size_t) (kBlock - 1) * n_rows);
@@ -938,15 +943,16 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
                 q[v] = (int8_t) std::lrintf(std::max(-127.0f, std::min(127.0f, h2f_host(row[v]) / scale)));
         }
         {
-            Track kept(&d->mem);
+            Track kept(&d->mem, &d->mem_n);
             d->fold_q = dalloc<int8_t>(hq.size());
             d->fold_sc = dalloc<float>(R), d->fold_xs = dalloc<float>(R);
         }
         cu(cudaMemcpy(d->fold_q, hq.data(), hq.size(), cudaMemcpyHostToDevice), "fold (int8)");
         cu(cudaMemcpy(d->fold_sc, sc.data(), (size_t) R * 4, cudaMemcpyHostToDevice), "fold (int8)");
-        for (auto it = d->mem.begin(); it != d->mem.end(); ++it)
-            if (*it == d->fold_w) {
-                d->mem.erase(it);
+        for (size_t i = 0; i < d->mem.size(); ++i)
+            if (d->mem[i] == d->fold_w) {
+                d->mem.erase(d->mem.begin() + i);
+                d->mem_n.erase(d->mem_n.begin() + i);
                 break;
             }
         cudaFree(d->fold_w);
@@ -1119,6 +1125,109 @@ void destroy(Drafter* d) {
     if (d->h_out) cudaFreeHost(d->h_out);
     if (d->par_h) cudaFreeHost(d->par_h);
     delete d;
+}
+
+Staged* stage_out(Drafter* d, Staged* reuse) {
+    if (!d) return nullptr;
+    cu(cudaStreamSynchronize(d->s), "stage_out");
+    auto* s = reuse ? reuse : new Staged;
+    s->d = d;
+    s->offs.clear(), s->sizes = d->mem_n, s->old.resize(d->mem.size());
+    size_t total = 0;
+    for (size_t i = 0; i < d->mem.size(); ++i) {
+        s->offs.push_back(total);
+        s->old[i] = (const uint8_t*) d->mem[i];
+        total += d->mem_n[i];
+    }
+    if (s->bytes && s->bytes_n < total) {
+        cudaFreeHost(s->bytes);   // (a smaller image than this one: the block taken anew)
+        s->bytes = nullptr, s->bytes_n = 0;
+    }
+    if (total && !s->bytes) {
+        s->bytes_n = total;
+        cu(cudaHostAlloc((void**) &s->bytes, total, cudaHostAllocPortable), "stage_out");
+    }
+    if (total > s->bytes_n) throw std::runtime_error("drafter: stage_out: the image grew past its block");
+    for (size_t i = 0; i < d->mem.size(); ++i)
+        if (d->mem_n[i])
+            cu(cudaMemcpyAsync(s->bytes + s->offs[i], d->mem[i], d->mem_n[i],
+                               cudaMemcpyDeviceToHost, d->s), "stage_out");
+    cu(cudaStreamSynchronize(d->s), "stage_out");
+    for (void* p : d->mem) cudaFree(p);
+    if (d->h_out) cudaFreeHost(d->h_out), d->h_out = nullptr;   // (taken anew at stage_in: rewritten each draft)
+    if (d->par_h) cudaFreeHost(d->par_h), d->par_h = nullptr;
+    for (auto& g : d->graph)   // (the first draft after stage_in records them again)
+        if (g) cudaGraphExecDestroy(g), g = nullptr;
+    d->graph_anchor = nullptr, d->graph_rows = 0, d->graph_vocab = 0;
+    d->head_q8 = nullptr, d->head_q8d = nullptr;   // (the target's own: re-pointed by the caller)
+    d->mem.clear(), d->mem_n.clear(), d->vram = 0;
+    return s;
+}
+Drafter* stage_in(Staged* s, cublasHandle_t blas, cudaStream_t stream) {
+    if (!s || !s->d) return nullptr;
+    Drafter* d = s->d;
+    uint8_t* block = nullptr;
+    int* new_h_out = nullptr;
+    int* new_par_h = nullptr;
+    size_t total = 0;
+    for (size_t n : s->sizes) total += n;
+    // Complete every fallible allocation and transfer before rebasing the host shell's pointers. If an
+    // allocation/copy fails, `s` remains a valid staged image and can be retried or destroyed safely.
+    try {
+        if (total) cu(cudaMalloc(&block, total), "stage_in");
+        if (total) {
+            cu(cudaMemcpyAsync(block, s->bytes, total, cudaMemcpyHostToDevice, stream), "stage_in");
+            cu(cudaStreamSynchronize(stream), "stage_in");
+        }
+        if (!d->h_out) cu(cudaHostAlloc((void**) &new_h_out, (kBlock - 1) * 4, cudaHostAllocDefault), "stage_in");
+        if (!d->par_h) {
+            cu(cudaHostAlloc((void**) &new_par_h, 8 * 4, cudaHostAllocDefault), "stage_in");
+            std::memset(new_par_h, 0, 8 * sizeof(int));
+        }
+        d->mem.reserve(d->mem.size() + (block ? 1 : 0));
+        d->mem_n.reserve(d->mem_n.size() + (block ? 1 : 0));
+    } catch (...) {
+        if (block) (void) cudaFree(block);
+        if (new_h_out) (void) cudaFreeHost(new_h_out);
+        if (new_par_h) (void) cudaFreeHost(new_par_h);
+        throw;
+    }
+    // (every device pointer rebased onto the block: each buffer's old address mapped to its slice)
+    auto at = [&](const void* p) -> uint8_t* {
+        if (!p) return nullptr;
+        for (size_t i = 0; i < s->old.size(); ++i)
+            if ((const uint8_t*) p >= s->old[i] && (const uint8_t*) p < s->old[i] + s->sizes[i])
+                return block + s->offs[i] + ((const uint8_t*) p - s->old[i]);
+        throw std::runtime_error("drafter: stage_in: a pointer outside the staged buffers");
+    };
+    auto R = [&](auto& p) { p = reinterpret_cast<std::decay_t<decltype(p)>>(at(p)); };
+    for (auto& l : d->L) {
+        R(l.in_norm), R(l.post_norm), R(l.dflare), R(l.q_norm), R(l.k_norm), R(l.k_norm_ctx);
+        for (DMat* m : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wkc, &l.wvc, &l.wgu, &l.wd}) R(m->bf), R(m->q), R(m->qd);
+        R(l.kc), R(l.vc), R(l.kc16), R(l.vc16), R(l.kc8), R(l.vc8);
+    }
+    R(d->ctx_tmp);
+    R(d->alpha), R(d->norm), R(d->mask), R(d->mk_dflare), R(d->rnn_b);
+    R(d->w1), R(d->rnn_w);
+    R(d->fold_w), R(d->fold_b), R(d->fold_q), R(d->fold_sc), R(d->fold_xs);
+    R(d->shortlist), R(d->shortlist_scores);
+    R(d->x), R(d->res), R(d->h), R(d->q), R(d->kk), R(d->vv), R(d->o), R(d->gu);
+    R(d->f_rnn), R(d->base), R(d->state), R(d->latent), R(d->proj), R(d->scratch), R(d->mix);
+    R(d->hb), R(d->hb2), R(d->rnn_in), R(d->x16);
+    R(d->pos), R(d->ctx_pos), R(d->toks), R(d->par);
+    d->blas = blas, d->s = stream;
+    if (new_h_out) d->h_out = new_h_out;
+    if (new_par_h) d->par_h = new_par_h;
+    if (block) d->mem.push_back((void*) block), d->mem_n.push_back(total);   // (destroy frees the one block)
+    d->vram = total;
+    // (s kept: its pinned block is the next stage_out's image buffer, and the engine frees it at its end)
+    return d;
+}
+void destroy(Staged* s) {
+    if (!s) return;
+    if (s->bytes) cudaFreeHost(s->bytes);   // (nothing of it on the device: stage_out freed that side)
+    delete s->d;
+    delete s;
 }
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
     d->head_q8 = q8, d->head_q8d = q8d;

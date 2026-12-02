@@ -1395,13 +1395,21 @@ int g_taps_ld = 0, g_final_tap = 7;   // (the final normed hidden: tap 7, a loop
 bool g_rec = false;
 
 // IK2_KV_GROW (a long context with the drafter): the K / V rows a full visit holds now, planned at the draft phase's
-// smaller cap (IK2_DRAFT_KV_CAP, default 165888) so the drafter fits beside the model, and grown to --max-context when
+// smaller cap (IK2_DRAFT_KV_CAP, or automatic from actual resident weight bytes and free VRAM) so the drafter fits, and grown to --max-context when
 // the drafter is unloaded at runtime - its room handed over.  The context itself stays --max-context's everywhere
 // else: admission, the attention's scratch, READY.  kv_cap_now == the context unless the two-phase plan was taken;
 // kv_target > kv_cap_now while the growth is still ahead.  g_spec_dead: the drafter was unloaded at runtime - one way,
 // no window again this session (its records and taps are freed; the graphs that baked them in are destroyed).
 int g_kv_cap_now = 0, g_kv_target = 0;
 bool g_spec_dead = false;
+// (the hand-off's other side: the drafter aside in host RAM - the VRAM freed, the image a copy away - brought
+//  back for an independent session short enough to live in the phase's rows.  g_kv_phase_cap: rows to shrink back to;
+//  g_last_spec_swap: the hysteresis, no ping-pong between the two states.  IK2_DRAFT_RELOAD=0: the v1 one way.)
+int g_kv_phase_cap = 0;
+double g_last_spec_swap = 0;
+ik2::draft::Staged* g_drafter_staged = nullptr;
+bool g_lookup_staged = false;
+std::vector<uint16_t> g_head16_staged;   // (the drafter's FP16 head copy, aside with it: re-decoded at a reload)
 
 // The drafter on another GPU (IK2_DRAFT_GPU=N, the two-GPU split): the drafter's 1.45 GiB (weights, context rows) then
 // do not come out of GPU 0's expert tier, and its prompt work (a projection of every prompt position's taps into its
@@ -7617,6 +7625,7 @@ int main(int argc, char** argv) {
             }
             if (cap >= 16384 && ctx > cap) {
                 g_kv_cap_now = cap;
+                g_kv_phase_cap = cap;   // (the rows the shrunk side returns to, a short session's own)
                 std::printf("NOTE maya-ik2: the draft phase - the K / V cache planned at %d positions%s of the "
                             "context's %d, grown to it once the drafter is unloaded (IK2_KV_GROW)\n", cap,
                             kv_cap_ask > 0 ? " (IK2_DRAFT_KV_CAP)" : " (as many as fit beside the drafter)", ctx);
@@ -9295,6 +9304,7 @@ int main(int argc, char** argv) {
         }
         int snap_next = 0;
         auto snap_copy = [&](Snap& sn, bool save) {
+            if (!save && sn.pos < 0) return;
             const size_t cc[4] = {KD, KD, C, C};
             const cudaMemcpyKind kv_dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
             const size_t row_b = (size_t) KD * kv_elem_b;
@@ -9465,7 +9475,11 @@ int main(int argc, char** argv) {
         // a cached session back on the GPU, as the session there (it leaves the cache)
         auto stash_take = [&](std::list<Stash>::iterator it) {
             const double ts = now();
+            use_dev(0);
+            // Invalidate all old-tier device snapshots only after the KV prefix has been safely staged.
             Stash& s = *it;
+            if (s.pos > g_kv_cap_now)
+                throw std::runtime_error("session cache: grow K/V before taking a longer session");
             lend_check(M, s.pos);   // (experts lent the K / V rows it writes given back first)
             Snap& sn = snaps[snap_next];
             snap_next = (snap_next + 1) % (int) snaps.size();
@@ -10196,6 +10210,34 @@ int main(int argc, char** argv) {
                 if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
             }
         };
+        // Test-only failures at KV transaction allocation sites. This does not wrap the process-wide allocator:
+        // IK2_TEST_KV_ALLOC_FAIL=grow-new:3,shrink-rollback:2, or grow-new:all (fail each matching allocation).
+        auto kv_test_alloc = [](void** p, size_t bytes, const char* site, int ordinal) {
+            static std::vector<std::string> fired;
+            const std::string key = std::string(site) + ":" + std::to_string(ordinal);
+            const char* env = getenv("IK2_TEST_KV_ALLOC_FAIL");
+            bool inject = false;
+            bool all = false;
+            if (env && *env) {
+                std::string list(env);
+                size_t at = 0;
+                while (at <= list.size()) {
+                    const size_t end = list.find(',', at);
+                    const std::string item = list.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                    if (item == key) inject = true;
+                    if (item == std::string(site) + ":all") all = true;
+                    if (end == std::string::npos) break;
+                    at = end + 1;
+                }
+            }
+            if (all || (inject && std::find(fired.begin(), fired.end(), key) == fired.end())) {
+                if (!all) fired.push_back(key);
+                *p = nullptr;
+                std::fprintf(stderr, "test fault injection: cudaMalloc failed at %s allocation %d\n", site, ordinal);
+                return cudaErrorMemoryAllocation;
+            }
+            return cudaMalloc(p, bytes);
+        };
         auto unload_drafter = [&](const char* why) {
             if (!drafter) return;
             size_t was = ik2::draft::bytes(drafter);   // (what this prints: everything the drafter took, measured)
@@ -10205,6 +10247,7 @@ int main(int argc, char** argv) {
                 if (Vi.rec_old[0]) was += ((size_t) 2 * KD + 2 * C) * (3 + ik2::draft::kBlock) * 4;
             for (const auto& st : g_offs.wstage) was += (size_t) st.n * st.sb;
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+            const bool reload_on = !(getenv("IK2_DRAFT_RELOAD") && !std::atoi(getenv("IK2_DRAFT_RELOAD")));
             if (g_drem.dev >= 0) {   // (IK2_DRAFT_GPU: the drafter's own GPU, its host buffers beside it)
                 CU(cudaEventDestroy(g_drem.ev_src));   // (its copy-down's, on GPU 0)
                 DevScope on(g_drem.dev);
@@ -10219,11 +10262,22 @@ int main(int argc, char** argv) {
                 CU(cudaFreeHost(g_drem.host));
                 CU(cudaFreeHost(g_drem.host_anchor));
                 g_drem.dev = -1;
+            } else if (reload_on) {
+                // (aside into pinned host RAM, not destroyed: a short session later brings it back in a
+                //  fraction of a second - the block kept over cycles, as the first one asked the host for it)
+                g_drafter_staged = ik2::draft::stage_out(drafter, g_drafter_staged);
+                g_lookup_staged = g_lookup;
+                if (g_draft_head16) {
+                    g_head16_staged.resize((size_t) c.n_rows * C);
+                    CU(cudaMemcpy(g_head16_staged.data(), g_draft_head16, g_head16_staged.size() * 2,
+                                  cudaMemcpyDeviceToHost));
+                }
             } else {
                 ik2::draft::destroy(drafter);
             }
             drafter = nullptr;
-            g_spec_dead = true;   // (one way: no window again this session, whatever a request asks for)
+            g_last_spec_swap = now();
+            g_spec_dead = true;
             if (g_taps) CU(cudaFree(g_taps));
             g_taps = nullptr;
             if (g_draft_head16) CU(cudaFree(g_draft_head16));
@@ -10258,9 +10312,11 @@ int main(int argc, char** argv) {
             size_t fr = 0, tot = 0;
             use_dev(0);
             CU(mem_info(&fr, &tot));
-            std::printf("NOTE maya-ik2: drafter unloaded (%.2f GiB freed, reason=%s)\n", was / 1073741824.0, why);
-            std::printf("INFO draft_state=unloaded kv_cap=%d vram_free=%zu unload_reason=%s failed_probes=%llu\n",
-                        g_kv_cap_now, fr >> 20, why, (unsigned long long) sctl.failed_probes);
+            std::printf("NOTE maya-ik2: drafter unloaded (%.2f GiB freed, reason=%s)%s\n", was / 1073741824.0, why,
+                        g_drafter_staged ? "; its image kept in host RAM - a short session brings it back" : "");
+            std::printf("INFO draft_state=%s kv_cap=%d vram_free=%zu unload_reason=%s failed_probes=%llu\n",
+                        g_drafter_staged ? "staged" : "unloaded", g_kv_cap_now, fr >> 20, why,
+                        (unsigned long long) sctl.failed_probes);
             std::fflush(stdout);
         };
         // the rows of every full visit grown to the context: the session's rows [0, pos) staged through host RAM -
@@ -10289,9 +10345,9 @@ int main(int argc, char** argv) {
                 if (M.L[Vi.l].sliding) continue;
                 uint8_t* ok = g_kv_fp8 ? Vi.kc8 : (uint8_t*) Vi.kc;
                 uint8_t* ov = g_kv_fp8 ? Vi.vc8 : (uint8_t*) Vi.vc;
-                CU(cudaMemcpyAsync(host.data() + h_at, ok, (size_t) pos * row_b, cudaMemcpyDeviceToHost, g_s));
+                CU(cudaMemcpy(host.data() + h_at, ok, (size_t) pos * row_b, cudaMemcpyDeviceToHost));
                 h_at += (size_t) pos * row_b;
-                CU(cudaMemcpyAsync(host.data() + h_at, ov, (size_t) pos * row_b, cudaMemcpyDeviceToHost, g_s));
+                CU(cudaMemcpy(host.data() + h_at, ov, (size_t) pos * row_b, cudaMemcpyDeviceToHost));
                 h_at += (size_t) pos * row_b;
                 old.push_back(ok), old.push_back(ov);
             }
@@ -10310,8 +10366,8 @@ int main(int argc, char** argv) {
                 bool ok_all = true;
                 for (int v = 0; v < n_full && ok_all; ++v) {
                     void *k = nullptr, *vv = nullptr;
-                    cudaError_t e = cudaMalloc(&k, row_bytes);
-                    if (e == cudaSuccess) e = cudaMalloc(&vv, row_bytes);
+                    cudaError_t e = kv_test_alloc(&k, row_bytes, "grow-new", v * 2 + 1);
+                    if (e == cudaSuccess) e = kv_test_alloc(&vv, row_bytes, "grow-new", v * 2 + 2);
                     if (e != cudaSuccess) {
                         if (k) (void) cudaFree(k);
                         (void) cudaGetLastError();
@@ -10334,8 +10390,8 @@ int main(int argc, char** argv) {
                 bool ok_all = true;
                 for (int v = 0; v < n_full && ok_all; ++v) {
                     void *k = nullptr, *vv = nullptr;
-                    cudaError_t e = cudaMalloc(&k, row_bytes);
-                    if (e == cudaSuccess) e = cudaMalloc(&vv, row_bytes);
+                    cudaError_t e = kv_test_alloc(&k, row_bytes, "grow-rollback", v * 2 + 1);
+                    if (e == cudaSuccess) e = kv_test_alloc(&vv, row_bytes, "grow-rollback", v * 2 + 2);
                     if (e != cudaSuccess) {
                         if (k) (void) cudaFree(k);
                         (void) cudaGetLastError();
@@ -10357,14 +10413,23 @@ int main(int argc, char** argv) {
                     if (M.L[Vi.l].sliding) continue;
                     uint8_t* nk = back_all[v_at2++];
                     uint8_t* nv = back_all[v_at2++];
-                    CU(cudaMemcpyAsync(nk, host.data() + h_at3, (size_t) pos * row_b, cudaMemcpyHostToDevice, g_s));
-                    CU(cudaMemcpyAsync(nv, host.data() + h_at3 + (size_t) pos * row_b, (size_t) pos * row_b,
-                                       cudaMemcpyHostToDevice, g_s));
+                    CU(cudaMemcpy(nk, host.data() + h_at3, (size_t) pos * row_b, cudaMemcpyHostToDevice));
+                    CU(cudaMemcpy(nv, host.data() + h_at3 + (size_t) pos * row_b, (size_t) pos * row_b,
+                                  cudaMemcpyHostToDevice));
                     h_at3 += 2 * (size_t) pos * row_b;
                     if (g_kv_fp8) Vi.kc8 = nk, Vi.vc8 = nv;
                     else Vi.kc = (uint16_t*) nk, Vi.vc = (uint16_t*) nv;
+                    Vi.kv_cap = back;
                 }
-                if (g_lend.on) g_lend.on = false;   // (their bufs name the freed rows: off, the state as it was)
+                if (g_lend.on) {
+                    g_lend.buf = back_all;
+                    g_lend.buf_bytes = (size_t) back * g_lend.row_bytes;
+                    std::fill(g_lend.top.begin(), g_lend.top.end(), g_lend.buf_bytes & ~(size_t) 255);
+                    g_lend.floor = 1 << 30;
+                    g_lend.slots.clear();
+                    std::fill(g_lend.placed.begin(), g_lend.placed.end(), 0);
+                    std::fill(g_lend.ptr.begin(), g_lend.ptr.end(), nullptr);
+                }
                 CU(cudaStreamSynchronize(g_s));
                 host.clear(), host.shrink_to_fit();
                 size_t fr2 = 0, tot2 = 0;
@@ -10381,9 +10446,9 @@ int main(int argc, char** argv) {
                 if (M.L[Vi.l].sliding) continue;   // (a sliding layer's ring stays the size it was)
                 uint8_t* nk = nv_all[v_at++];
                 uint8_t* nv = nv_all[v_at++];
-                CU(cudaMemcpyAsync(nk, host.data() + h_at2, (size_t) pos * row_b, cudaMemcpyHostToDevice, g_s));
-                CU(cudaMemcpyAsync(nv, host.data() + h_at2 + (size_t) pos * row_b, (size_t) pos * row_b,
-                                   cudaMemcpyHostToDevice, g_s));
+                CU(cudaMemcpy(nk, host.data() + h_at2, (size_t) pos * row_b, cudaMemcpyHostToDevice));
+                CU(cudaMemcpy(nv, host.data() + h_at2 + (size_t) pos * row_b, (size_t) pos * row_b,
+                              cudaMemcpyHostToDevice));
                 h_at2 += 2 * (size_t) pos * row_b;
                 if (g_kv_fp8) Vi.kc8 = nk, Vi.vc8 = nv;
                 else Vi.kc = (uint16_t*) nk, Vi.vc = (uint16_t*) nv;
@@ -10413,6 +10478,220 @@ int main(int argc, char** argv) {
                 //  graphs' room came back with it - measured before anything records another one)
                 if (g_kv_target > g_kv_cap_now) kv_grow();
             }
+        };
+        // the rows back to the phase's: the mirror of kv_grow for a session that starts over - the old rows
+        // not carried (the session cache holds the old session, as any switch does), the arrays simply the
+        // phase's rows again, the graphs and the lenders' pointers moving with them.
+        auto kv_shrink = [&](int tgt) -> bool {
+            if (tgt <= 0) return false;
+            if (tgt >= g_kv_cap_now) return true;
+            const size_t row_b = (size_t) KD * (g_kv_fp8 ? 1 : 2);
+            int n_full = 0;
+            for (const auto& Vi : M.V)
+                if (!M.L[Vi.l].sliding) ++n_full;
+            const double ts = now();
+            // A shrink starts a new session in the smaller residency tier.  Old snapshots are invalidated;
+            // their metadata buffers are fixed startup allocations, but their larger KV copies stay in host RAM.
+            for (auto& sn : snaps) sn.pos = -1;
+            for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+            graphs_drop();
+            lend_back(M, 1 << 30);
+            std::vector<uint8_t*> old;
+            size_t b_at = 0;
+            const bool lend_ok = g_lend.on && g_lend.buf.size() == (size_t) n_full * 2;
+            if (g_lend.on && !lend_ok) g_lend.on = false;
+            // Preserve the live prefix in host staging, then release the grown arrays before asking for
+            // smaller ones.  Allocating the replacement beside the old cache can fail on a full card, even
+            // though the smaller final cache would fit.
+            const int pos = std::min((int) hist.size(), tgt);
+            const size_t copy_b = (size_t) pos * row_b;
+            std::vector<uint8_t> host((size_t) n_full * 2 * copy_b);
+            size_t h_at = 0;
+            for (auto& Vi : M.V) {
+                if (M.L[Vi.l].sliding) continue;
+                uint8_t* ok = g_kv_fp8 ? Vi.kc8 : (uint8_t*) Vi.kc;
+                uint8_t* ov = g_kv_fp8 ? Vi.vc8 : (uint8_t*) Vi.vc;
+                CU(cudaMemcpy(host.data() + h_at, ok, copy_b, cudaMemcpyDeviceToHost));
+                h_at += copy_b;
+                CU(cudaMemcpy(host.data() + h_at, ov, copy_b, cudaMemcpyDeviceToHost));
+                h_at += copy_b;
+                old.push_back(ok), old.push_back(ov);
+            }
+            CU(cudaStreamSynchronize(g_s));
+            for (uint8_t* p : old) CU(cudaFree(p));
+            old.clear();
+            std::vector<uint8_t*> smaller;
+            for (auto& Vi : M.V) {
+                if (M.L[Vi.l].sliding) continue;
+                void *k = nullptr, *v = nullptr;
+                const size_t bytes = (size_t) tgt * KD * (g_kv_fp8 ? 1 : 2);
+                const int alloc_ordinal = (int) smaller.size() + 1;
+                cudaError_t e = kv_test_alloc(&k, bytes, "shrink-new", alloc_ordinal);
+                if (e == cudaSuccess) e = kv_test_alloc(&v, bytes, "shrink-new", alloc_ordinal + 1);
+                if (e != cudaSuccess) {
+                    if (k) (void) cudaFree(k);
+                    for (uint8_t* p : smaller) (void) cudaFree(p);
+                    (void) cudaGetLastError();
+                    // Best-effort exact rollback to the old capacity, with contents restored from host staging.
+                    const size_t back_bytes = (size_t) g_kv_cap_now * KD * (g_kv_fp8 ? 1 : 2);
+                    std::vector<uint8_t*> back;
+                    bool ok = true;
+                    for (int i = 0; i < n_full * 2 && ok; ++i) {
+                        void* p = nullptr;
+                        if (kv_test_alloc(&p, back_bytes, "shrink-rollback", i + 1) != cudaSuccess) ok = false;
+                        else back.push_back((uint8_t*) p);
+                    }
+                if (!ok) {
+                    for (uint8_t* p : back) (void) cudaFree(p);
+                    host.clear();
+                    die("IK2_DRAFT_RELOAD: KV shrink allocation failed and the prior cache could not be restored");
+                    }
+                    size_t at = 0;
+                    int i = 0;
+                    for (auto& R : M.V) {
+                        if (M.L[R.l].sliding) continue;
+                        CU(cudaMemcpy(back[i], host.data() + at, copy_b, cudaMemcpyHostToDevice)); at += copy_b;
+                        CU(cudaMemcpy(back[i + 1], host.data() + at, copy_b, cudaMemcpyHostToDevice)); at += copy_b;
+                        if (g_kv_fp8) R.kc8 = back[i], R.vc8 = back[i + 1];
+                        else R.kc = (uint16_t*) back[i], R.vc = (uint16_t*) back[i + 1];
+                        R.kv_cap = g_kv_cap_now;
+                        i += 2;
+                    }
+                    g_lend.on = false;
+                    host.clear();
+                    std::printf("NOTE maya-ik2: KV shrink to %d did not fit; kept the prior %d-row cache, drafter restore skipped\n",
+                                tgt, g_kv_cap_now);
+                    std::fflush(stdout);
+                    return false;
+                }
+                uint8_t* nk = (uint8_t*) k;
+                uint8_t* nv = (uint8_t*) v;
+                smaller.push_back(nk), smaller.push_back(nv);
+                if (g_kv_fp8) Vi.kc8 = nk, Vi.vc8 = nv;
+                else Vi.kc = (uint16_t*) nk, Vi.vc = (uint16_t*) nv;
+                Vi.kv_cap = tgt;
+                if (lend_ok) g_lend.buf[b_at] = nk, g_lend.buf[b_at + 1] = nv, b_at += 2;
+            }
+            h_at = 0;
+            for (auto& Vi : M.V) {
+                if (M.L[Vi.l].sliding) continue;
+                uint8_t* nk = g_kv_fp8 ? Vi.kc8 : (uint8_t*) Vi.kc;
+                uint8_t* nv = g_kv_fp8 ? Vi.vc8 : (uint8_t*) Vi.vc;
+                CU(cudaMemcpy(nk, host.data() + h_at, copy_b, cudaMemcpyHostToDevice)); h_at += copy_b;
+                CU(cudaMemcpy(nv, host.data() + h_at, copy_b, cudaMemcpyHostToDevice)); h_at += copy_b;
+            }
+            CU(cudaStreamSynchronize(g_s));
+            host.clear();
+            for (auto& sn : snaps) sn.pos = -1;  // (their KV snapshots belong to the old, larger tier)
+            if (lend_ok && g_lend.on) {
+                g_lend.buf = smaller;
+                g_lend.buf_bytes = (size_t) tgt * g_lend.row_bytes;
+                std::fill(g_lend.top.begin(), g_lend.top.end(), g_lend.buf_bytes & ~(size_t) 255);
+                g_lend.floor = 1 << 30;
+                g_lend.slots.clear();
+                std::fill(g_lend.placed.begin(), g_lend.placed.end(), 0);
+                std::fill(g_lend.ptr.begin(), g_lend.ptr.end(), nullptr);
+            }
+            // Session-cache entries remain host-owned; longer cached prefixes grow KV before stash_take writes them back.
+            g_kv_cap_now = tgt;
+            size_t fr = 0, tot = 0;
+            use_dev(0);
+            CU(mem_info(&fr, &tot));
+            std::printf("NOTE maya-ik2: the K / V cache shrunk back to the phase's %d positions (%.1f s)\n",
+                        g_kv_cap_now, now() - ts);
+            std::printf("INFO kv_cap=%d kv_target=%d draft_state=%s vram_free=%zu\n", g_kv_cap_now, g_kv_target,
+                        g_drafter_staged ? "staged" : "off", fr >> 20);
+            std::fflush(stdout);
+            return true;
+        };
+        // a short session after the hand-off brings the drafter back: the image in host RAM copied onto the
+        // card (a tenth of a second), the rows shrunk to the phase's first, the records and the taps the
+        //  drafter's windows need taken anew, and a hysteresis so a workload of alternating sessions cannot
+        //  ping-pong the two states (IK2_DRAFT_RELOAD_MIN_S, default 120 s; IK2_DRAFT_RELOAD=0: never).
+        auto maybe_restore_drafter = [&](int need) -> bool {
+            if (!g_drafter_staged || !g_drafter_staged->d || g_kv_phase_cap <= 0 ||
+                g_kv_cap_now <= g_kv_phase_cap)
+                return false;
+            if (getenv("IK2_DRAFT_RELOAD") && !std::atoi(getenv("IK2_DRAFT_RELOAD"))) return false;
+            if (need + 64 > g_kv_phase_cap) return false;   // (a long one: it crosses the phase at once, as before)
+            const double dwell = getenv("IK2_DRAFT_RELOAD_MIN_S")
+                                     ? std::max(0.0, std::atof(getenv("IK2_DRAFT_RELOAD_MIN_S"))) : 120.0;
+            if (now() - g_last_spec_swap < dwell) return false;
+            const double tr = now();
+            if (!kv_shrink(g_kv_phase_cap)) return false;
+            // Start the next session at position zero before allocating drafter-side workspaces.
+            reset();
+            // (the drafter's own image back: the head is the target's and re-pointed below, the graphs recapture
+            //  on the first draft, the records and the taps are the window path's own again)
+            try {
+                drafter = ik2::draft::stage_in(g_drafter_staged, g_blas, g_s);
+            } catch (const std::exception& e) {
+                g_spec_dead = true;
+                std::printf("NOTE maya-ik2: drafter restore failed (%s); continuing without drafting in the phase KV tier\n",
+                            e.what());
+                std::fflush(stdout);
+                return false;
+            }
+            g_drafter_staged->d = nullptr;   // (the block kept: the next hand-off's image buffer)
+            if (!g_head16_staged.empty()) {
+                g_draft_head16 = dalloc<uint16_t>(g_head16_staged.size());
+                CU(cudaMemcpy(g_draft_head16, g_head16_staged.data(), g_head16_staged.size() * 2,
+                              cudaMemcpyHostToDevice));
+                g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
+            } else if (M.out_w.q8) {
+                ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
+            }
+            g_taps_ld = std::max(chunk, ik2::draft::kBlock);
+            g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * C);
+            for (auto& Vi : M.V) {
+                const size_t cc[4] = {KD, KD, C, C};
+                for (int i = 0; i < 4; ++i) {
+                    Vi.rec_old[i] = dalloc<float>(3 * cc[i]);
+                    Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
+                }
+            }
+            if (g_off && g_offs.wstage.empty() && !g_offs.pool.empty()) {
+                // (the verify window's staging pools, as the load made them: the tier gives the room back here)
+                std::vector<size_t> sizes;
+                for (int l = 0; l < c.n_layer; ++l) {
+                    const size_t sb = M.L[l].slot_bytes;
+                    if (std::find(sizes.begin(), sizes.end(), sb) == sizes.end()) sizes.push_back(sb);
+                }
+                for (size_t sb : sizes) {
+                    k::OffStage st;
+                    st.sb = sb, st.n = kOffWin;
+                    st.data = dalloc<uint8_t>((size_t) kOffWin * sb);
+                    st.tag = dalloc<int>(kOffWin);
+                    st.used = dalloc<uint32_t>(kOffWin);
+                    st.hand = dalloc<int>(1);
+                    CU(cudaMemsetAsync(st.tag, 0xff, (size_t) kOffWin * 4, g_s));
+                    CU(cudaMemsetAsync(st.used, 0, (size_t) kOffWin * 4, g_s));
+                    CU(cudaMemsetAsync(st.hand, 0, 4, g_s));
+                    g_offs.wstage.push_back(st);
+                    std::vector<cudaEvent_t> a(kOffWin), b(kOffWin);
+                    for (int i = 0; i < kOffWin; ++i) {
+                        CU(cudaEventCreateWithFlags(&a[i], cudaEventDisableTiming));
+                        CU(cudaEventCreateWithFlags(&b[i], cudaEventDisableTiming));
+                    }
+                    g_offs.ring_free.push_back(a), g_offs.ring_full.push_back(b), g_offs.ring_hand.push_back(0);
+                }
+                g_off_draft = true;
+            }
+            g_blk.ready = false;   // (its buffers were freed with the drafter: the first window takes them anew)
+            g_spec_dead = false;
+            g_lookup = g_lookup_staged;
+            sctl.use_model = true, sctl.use_lookup = g_lookup;
+            sctl.failed_probes = 0;   // (a new session's workload: the run of losses starts over)
+            g_last_spec_swap = now();
+            size_t fr = 0, tot = 0;
+            use_dev(0);
+            CU(mem_info(&fr, &tot));
+            std::printf("NOTE maya-ik2: drafter back from host RAM (%.0f ms), the phase's rows again - short "
+                        "sessions draft as at the start\n", (now() - tr) * 1e3);
+            std::printf("INFO draft_state=active kv_cap=%d vram_free=%zu reload_reason=short_session\n",
+                        g_kv_cap_now, fr >> 20);
+            std::fflush(stdout);
+            return true;
         };
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
         while (next_line(line)) {
@@ -10498,7 +10777,7 @@ int main(int argc, char** argv) {
             // (the drafter's give-up, then this request's own guard: between requests, before its prompt is read - a
             //  prompt that crosses the rows the drafter left room at grows them first, the drafter unloaded with them)
             maybe_unload_drafter();
-            const bool spec_on = (drafter || g_lookup) && spec_path();
+            bool spec_on = (drafter || g_lookup) && spec_path();
             if (g_kv_target > g_kv_cap_now && (int) ids.size() + 1 > g_kv_cap_now) {
                 if (drafter) unload_drafter("context");
                 const bool grew = kv_grow();
@@ -10512,8 +10791,9 @@ int main(int argc, char** argv) {
                 }
             }
             // (drafting for this request: spec=1 asks for none; the prompt lookup's history its tokens; the Monitor's
-            //  figures - STAT draft_acc / draft_off, DONE's kept and offered - this request's drafts)
-            const bool req_spec = spec_on && spec_key != 1;
+            //  figures - STAT draft_acc / draft_off, DONE's kept and offered - this request's drafts.  A restored
+            //  drafter (a short session after the hand-off) re-takes these below, at its switch)
+            bool req_spec = spec_on && spec_key != 1;
             const int req_wmax = spec_key >= 2 ? std::min(spec_key, kBlockMax) : kBlockMax;
             const uint64_t kept0 = sctl.kept(), offered0 = sctl.offered();
             uint64_t req_rounds = 0;
@@ -10563,6 +10843,20 @@ int main(int argc, char** argv) {
                 if (it != stash.end() && (size_t) it->pos > here) {
                     it->used = ++sc_clock;
                     stash_put(it);   // (the session on the GPU first: this request replaces it)
+                    // This LRU may hold a session cached before a shrink. The host-owned Stash remains
+                    // the source of truth; discard device snapshots before the grown session is restored.
+                    for (auto& sn : snaps) sn.pos = -1;
+                    if (it->pos > g_kv_cap_now) {
+                        if (drafter) unload_drafter("context");
+                        if (!kv_grow()) {
+                            std::printf("ERR cached session needs %d K/V rows, this card grew only to %d\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                        it->pos, g_kv_cap_now, ids.size());
+                            std::fflush(stdout);
+                            busy = false;
+                            g_wd_busy = false;
+                            continue;
+                        }
+                    }
                     L = (size_t) stash_take(it);
                 }
             }
@@ -10578,6 +10872,17 @@ int main(int argc, char** argv) {
                     // (the same tokens again: the last logits answer)
                 } else if (best >= 0) {
                     const int sp = snaps[best].pos;
+                    if (sp > g_kv_cap_now) {
+                        if (drafter) unload_drafter("context");
+                        if (!kv_grow()) {
+                            std::printf("ERR cached snapshot needs %d K/V rows, this card grew only to %d\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                        sp, g_kv_cap_now, ids.size());
+                            std::fflush(stdout);
+                            busy = false;
+                            g_wd_busy = false;
+                            continue;
+                        }
+                    }
                     snap_copy(snaps[best], false);
                     for (auto& sn : snaps)
                         if (sn.pos > sp) sn.pos = -1;
@@ -10586,8 +10891,20 @@ int main(int argc, char** argv) {
                     last.clear();
                     L = sp;
                 } else {
+                    // (a session that shares too little starts over - and a short one brings the drafter back
+                    //  from its host-RAM image, the rows shrunk to the phase's first)
                     stash_put(stash.end());   // (another session, or too little shared: the one there is kept aside)
+                    const bool restored = maybe_restore_drafter((int) ids.size() + max_new);
                     reset(), L = 0;
+                    if (restored) {
+                        // (this request drafts after all: its source counts and its controller state taken anew)
+                        req_spec = spec_key != 1;
+                        if (req_spec) {
+                            lk.reset();
+                            lk.append(ids.data(), ids.size());
+                            sctl.begin((int) ids.size());
+                        }
+                    }
                 }
             }
             const int cached = (int) L;
@@ -10886,6 +11203,7 @@ int main(int argc, char** argv) {
         }
         g_cpu.reset();
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)
+        if (g_drafter_staged) ik2::draft::destroy(g_drafter_staged), g_drafter_staged = nullptr;
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT / end of input: out at once, as maya-hy4 - the OS frees the pinned runs and the driver's state)
     }
