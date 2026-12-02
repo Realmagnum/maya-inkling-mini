@@ -420,7 +420,8 @@ changes: the tokens are the same with drafting or without.
 either the drafter beside the model or the full context's K / V cache, not both, a long context with `--draft` used
 to be plain decoding from the start (the drafter left out with a NOTE). With `IK2_KV_GROW=1` (single-slot `--serve`,
 one GPU) the start plans the draft phase instead: the K / V rows of every full visit allocated at
-`IK2_DRAFT_KV_CAP` positions (default 165,888) - the drafter fits beside the model exactly as at that context -
+`IK2_DRAFT_KV_CAP` positions (unset or 0: auto-sized from the model's actual resident weight bytes and free
+VRAM, as many rows as fit beside the drafter; a positive value fixes the cap) -
 while `READY` and the admission still name the full `--max-context` (`INFO kv_phase=1 kv_cap=... kv_target=...`).
 The drafter then goes when it stops paying: after `IK2_DRAFT_GIVEUP` (default 3) probe windows that lost in a row -
 the controller's own looks, only the model drafter's, a window that wins taking the run back to zero - or at once,
@@ -428,14 +429,24 @@ at a request boundary, where the next request would cross the rows the phase hol
 rows, taps, the verify window's records and staging) is freed, the prompt lookup goes with it (its windows run on
 the same records), and the K / V rows are grown to the full context: the session's rows `[0, pos)` copied into new
 arrays, the token / window CUDA graphs recaptured on their next use, the KV-lent experts re-placed from the next
-request on - the same session then runs on to the full context, plain, at the plain decoding's speed. One way: the
-drafter is never reloaded this session (`NOTE maya-ik2: drafter unloaded (X GiB freed, reason=probes|context)`,
-`INFO draft_state=unloaded kv_cap=... vram_free=...`, the server's `/health` carries them). Off (the default) the
-plan is as before: the rows the context's, the drafter left out where it does not fit. One RTX 4060 Ti 16 GB,
-Inkling-2-Mini GSQ-RCO IQ3_S, `--max-context 225280`, `IK2_KV=fp8`, DSpark Q8_0, `IK2_DRAFT_CTX=16384`: the draft
-phase at 165,888 rows decodes a 162K-deep session at 46.6 tok/s (as at that context without the feature, the
-drafter's own speedup), and after the hand-off the same session runs to 224,928 positions at the plain 32.6 - one
-start, one plan, the drafter's speed where it pays and its room where the context needs it.
+request on - the same session then runs on to the full context, plain, at the plain decoding's speed
+(`NOTE maya-ik2: drafter unloaded (X GiB freed, reason=probes|context)`,
+`INFO draft_state=staged|unloaded kv_cap=... vram_free=...`, the server's `/health` carries them).
+The hand-off is reversible by default (`IK2_DRAFT_RELOAD=1`): the drafter is staged in pinned host RAM rather than
+read again from disk. A later independent request that fits the draft phase (including its output budget and
+64 tokens of headroom) can shrink the K / V rows back and restore the drafter, after a minimum dwell of
+`IK2_DRAFT_RELOAD_MIN_S` (default 120 seconds) since the last swap; a continuing session does not trigger reload.
+`IK2_DRAFT_RELOAD=0` instead makes the hand-off one-way for the process: no reload and no shrink back. The
+one-way regression harness `tools/ik2_check_unload.py` explicitly sets this and retains a fixed 165,888-row
+harness default for its historical acceptance figures; `--kv-cap=0` clears any inherited cap and tests auto-sizing.
+With `IK2_KV_GROW` off (the default), the plan is as before: the rows the context's, the drafter left out where it
+does not fit.
+
+Historical one-way benchmark (fixed `IK2_DRAFT_KV_CAP=165888`, not the current auto-cap default): one RTX 4060 Ti
+16 GB, Inkling-2-Mini GSQ-RCO IQ3_S, `--max-context 225280`, `IK2_KV=fp8`, DSpark Q8_0,
+`IK2_DRAFT_CTX=16384`. The draft phase at 165,888 rows decoded a 162K-deep session at 46.6 tok/s (as at that context
+without the feature, the drafter's own speedup), and after the hand-off the same session ran to 224,928 positions
+at the plain 32.6 tok/s - one start, one plan, the drafter's speed where it pays and its room where the context needs it.
 
 Whether a window pays depends on the text: the drafts are taken 1.8 tokens a step in prose, 3 in new code, 4.3 in a
 document's edit. A controller decides each step (`SpecCtl`): a window of B's expected tokens - the recent share of

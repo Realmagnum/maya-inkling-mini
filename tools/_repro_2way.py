@@ -15,11 +15,24 @@ ap.add_argument("--reload", choices=["on", "off"], default="on")
 ap.add_argument("--dwell", type=float, default=0, help="IK2_DRAFT_RELOAD_MIN_S")
 ap.add_argument("--expect-no-restore", action="store_true", help="assert dwell blocks restore, then exit")
 ap.add_argument("--probe-only", action="store_true", help="exercise loss-triggered drafter unload")
+ap.add_argument("--probe-no-grow", action="store_true",
+                help="exercise natural probe losses with IK2_KV_GROW=0 and assert no unload")
 ap.add_argument("--probe-depth", type=int, default=162000, help="deep prompt length for probe-trigger testing")
 ap.add_argument("--cache-return-only", action="store_true", help="validate return of the long session cache prefix")
-ap.add_argument("--fault-case", choices=["grow-rollback", "shrink-rollback", "grow-rollback-fatal",
-                                        "shrink-rollback-fatal"], help="inject scoped KV allocation failure")
+ap.add_argument("--fault-case", choices=["grow-rollback", "grow-decode-rollback", "shrink-rollback",
+                                        "grow-rollback-fatal", "shrink-rollback-fatal"],
+                help="inject scoped KV allocation failure (grow-decode-rollback disables EOS)")
 a = ap.parse_args()
+if a.fault_case:
+    if a.plan_only or a.probe_only or a.probe_no_grow or a.cache_return_only or a.expect_no_restore:
+        ap.error("fault-case cannot be combined with other targeted test modes")
+    if a.fault_case.startswith("shrink-") and (a.reload == "off" or a.dwell > 0):
+        ap.error("shrink fault cases require --reload on and --dwell 0")
+if a.fault_case == "grow-decode-rollback":
+    if not 16384 <= a.kv_cap < a.max_context - 128:
+        ap.error("grow-decode-rollback needs a fixed --kv-cap >= 16384 and --max-context > kv-cap + 128")
+    if a.plan_only or a.probe_only or a.probe_no_grow or a.cache_return_only or a.expect_no_restore:
+        ap.error("grow-decode-rollback cannot be combined with other targeted test modes")
 sys.path.insert(0, str(ROOT / "tools"))
 import strata_tokenizer as ST
 from ik2_check_unload import Engine, ids_tokens
@@ -28,7 +41,13 @@ tok = ST.Tokenizer.from_dir(a.tokenizer)
 env = {**dict(os.environ), "IK2_KV": "fp8", "IK2_DRAFT_CTX": "16384", "IK2_KV_GROW": "1",
        "IK2_DRAFT_GIVEUP": "1", "IK2_DRAFT_UNLOAD_LOG": "1",
        "IK2_DRAFT_RELOAD_MIN_S": str(a.dwell), "IK2_SESSION_CACHE_GB": "4"}
-if a.fault_case in ("grow-rollback", "grow-rollback-fatal"):
+if a.probe_no_grow:
+    if a.fault_case or a.plan_only or a.cache_return_only or a.expect_no_restore:
+        ap.error("probe-no-grow cannot be combined with other targeted test modes")
+    env["IK2_KV_GROW"] = "0"
+if not a.fault_case:
+    env.pop("IK2_TEST_KV_ALLOC_FAIL", None)
+if a.fault_case in ("grow-rollback", "grow-decode-rollback", "grow-rollback-fatal"):
     env["IK2_TEST_KV_ALLOC_FAIL"] = "grow-new:all"
     if a.fault_case == "grow-rollback-fatal":
         env["IK2_TEST_KV_ALLOC_FAIL"] += ",grow-rollback:all"
@@ -36,8 +55,7 @@ elif a.fault_case in ("shrink-rollback", "shrink-rollback-fatal"):
     env["IK2_TEST_KV_ALLOC_FAIL"] = "shrink-new:all"
     if a.fault_case == "shrink-rollback-fatal":
         env["IK2_TEST_KV_ALLOC_FAIL"] += ",shrink-rollback:all"
-if a.reload == "off":
-    env["IK2_DRAFT_RELOAD"] = "0"
+env["IK2_DRAFT_RELOAD"] = "1" if a.reload == "on" else "0"
 if a.kv_cap > 0:
     env["IK2_DRAFT_KV_CAP"] = str(a.kv_cap)
 else:
@@ -46,7 +64,9 @@ eng = Engine([str(ROOT / "build" / "maya-ik2.exe"),
               "--model", a.model,
               "--max-context", str(a.max_context), "--drafting", "on",
               "--draft", r"D:\AI\models\hf\alesha-pro\Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF\dspark-Inkling-2-Mini-Q8_0.gguf",
-              "--chunk", "512", "--serve"], env, "repro2way-engine.log")
+              "--chunk", "512", "--serve"] +
+             (["--eos", "-1"] if a.fault_case == "grow-decode-rollback" else []),
+             env, "repro2way-engine.log")
 atexit.register(eng.close)
 
 def require(ok, label):
@@ -68,6 +88,8 @@ if a.kv_cap == 0:
     phase_cap = auto_cap
 else:
     phase_cap = a.kv_cap
+if a.fault_case:
+    require(phase_cap < a.max_context, "fault-case requires an active growth phase")
 if a.plan_only:
     print(f"PLANNER PASS: max_context={a.max_context} phase_cap={phase_cap} auto={a.kv_cap == 0} "
           f"growth_planned={phase_cap < a.max_context}", flush=True)
@@ -77,11 +99,55 @@ if a.plan_only:
 def last(pat):
     return next((l for l in reversed(eng.seen) if pat in l), None)
 
-if a.probe_only:
+if a.fault_case == "grow-decode-rollback":
+    # ids_tokens is approximate (+/- a sentence); slice to an exact boundary. With spec=1,
+    # hist advances one row per streamed token and the decode guard trips at cap - 1.
+    # --eos -1 keeps even the model's natural EOS from stopping this request early;
+    # GEN has no per-request eos/stop override in the current --serve parser.
+    near_cap, _ = ids_tokens(tok, phase_cap, 1707)
+    near_cap = near_cap[:phase_cap - 64]
+    require(len(near_cap) == phase_cap - 64, "could not build exact near-cap prompt")
+    mark = len(eng.seen)
+    forced_ids = tok.encode(" ordinary") * 128
+    require(len(forced_ids) >= 128, "could not encode forced ordinary tokens")
+    forced = ",".join(str(t) for t in forced_ids[:128])
+    toks, failed, mid = eng.gen(near_cap, 128, f" temperature=0 spec=1 starts={forced}", timeout=600)
+    print("DECODE ROLLBACK:", failed, "| streamed:", len(toks or []), flush=True)
+    require(failed is None, "injected decode growth failure unexpectedly completed")
+    require(len(toks or []) == phase_cap - 1 - len(near_cap),
+            "decode failure did not occur after streaming to the phase-cap boundary")
+    require(any(line.startswith("ERR the answer passes the K / V rows") for line in mid),
+            "missing decode-specific capacity ERR (a prefill rejection is not this regression)")
+    # Engine.gen drains the ERR's trailing DONE but does not return it. Check the captured
+    # protocol too: the normal epilogue must account for already streamed tokens exactly once.
+    request_lines = eng.seen[mark:]
+    endings = [line.split() for line in request_lines if line.startswith("DONE ")]
+    require(len(endings) == 1 and int(endings[0][1]) == len(toks) and
+            endings[0][5] == "cancel" and int(endings[0][7]) == 0,
+            "decode rollback did not emit one cancel DONE with the streamed count and no drafts")
+    require(eng.proc.poll() is None, "recoverable decode rollback terminated the engine")
+    require(last("drafter unloaded") is not None and "reason=context" in last("drafter unloaded"),
+            "decode boundary did not unload the drafter for context growth")
+    require(last(f"K / V cache grown to {a.max_context}") is None,
+            "faulted decode growth unexpectedly committed the larger KV tier")
+    short_ids, _ = ids_tokens(tok, 512, 1708)
+    recovered_tokens, recovered, recovery_lines = eng.gen(short_ids, 16, " temperature=0 spec=1", timeout=600)
+    print("DECODE RECOVERY:", recovered, flush=True)
+    require(recovered is not None and recovered["reason"] == "length" and
+            recovered["n_out"] == 16 and len(recovered_tokens or []) == 16 and recovered["offered"] == 0,
+            "short request did not complete after decode rollback (or read a stale DONE)")
+    require(not any(line.startswith("ERR") for line in recovery_lines) and eng.proc.poll() is None,
+            "decode rollback left serving unhealthy")
+    eng.close()
+    print("DECODE GROW ALLOCATION ROLLBACK PASS", flush=True)
+    raise SystemExit(0)
+
+if a.probe_only or a.probe_no_grow:
     # Probe losses are depth-sensitive: use the same deep continuation as the original acceptance
     # harness, but leave enough phase-cap headroom that unload cannot be caused by context growth.
-    require(a.probe_depth + 4096 < phase_cap,
-            f"probe depth {a.probe_depth} must stay safely below phase cap {phase_cap}")
+    probe_cap = a.max_context if a.probe_no_grow else phase_cap
+    require(a.probe_depth + 4096 < probe_cap,
+            f"probe depth {a.probe_depth} must stay safely below available cap {probe_cap}")
     prefix, _ = ids_tokens(tok, a.probe_depth, 31336)
     _, seeded, _ = eng.gen(prefix, 64, " temperature=0")
     require(seeded is not None and seeded["reason"] == "stop", "deep probe seed prompt failed")
@@ -99,6 +165,15 @@ if a.probe_only:
         if unload:
             break
     print("PROBE UNLOAD:", unload, flush=True)
+    if a.probe_no_grow:
+        require(n_probes >= 3, "opt-out test inconclusive: natural workload did not produce three failed probes")
+        require(unload is None and last("draft_state=unloaded") is None,
+                "IK2_KV_GROW=0 unexpectedly unloaded the drafter")
+        require(last("grown to") is None and eng.proc.poll() is None,
+                "opt-out unexpectedly grew KV or terminated serving")
+        eng.close()
+        print("PROBE NO-GROW OPT-OUT PASS", flush=True)
+        raise SystemExit(0)
     require(unload is not None and "reason=probes" in unload,
             "probe losses did not trigger drafter unload")
     require(last("unload_reason=probes") is not None, "probe unload telemetry missing")
@@ -143,6 +218,9 @@ if a.cache_return_only and a.kv_cap == 0:
 
 if a.cache_return_only:
     long_target = max(long_target, phase_cap + 2048)
+if a.fault_case:
+    require(long_target > phase_cap and long_target + 96 < a.max_context,
+            "fault-case requires a long prompt crossing the phase cap with generation headroom")
 if long_target <= phase_cap:
     print(f"AUTO CAP NO-GROW: phase cap {phase_cap} covers the test prompt {long_target}; handoff is not applicable",
           flush=True)
@@ -219,6 +297,21 @@ if a.cache_return_only:
 
 # 3) a NEW SHORT session: must restore the drafter and shrink the rows
 ids, codes = ids_tokens(tok, 1500, 77)
+if not a.fault_case:
+    # Restore during a plain request first: restored spec availability must still maintain
+    # the drafter's context on plain decode steps, even though no windows are requested.
+    plain_open = tok.encode("The three codes are")
+    require(len(plain_open) >= 4, "plain restore opening needs at least four tokens")
+    plain_start = ",".join(str(t) for t in plain_open[:4])
+    plain_tokens, plain_done, _ = eng.gen(ids, 4, f" temperature=0 spec=1 starts={plain_start}")
+    print("REQ3 plain restore:", plain_done, flush=True)
+    require(plain_done is not None and plain_done["reason"] == "length" and
+            plain_done["n_out"] == 4 and plain_done["offered"] == 0,
+            "plain short request failed or unexpectedly drafted after restore")
+    require(last("drafter back from host RAM") is not None, "plain request did not restore drafter")
+    require(last(f"shrunk back to the phase's {phase_cap}") is not None,
+            "plain request did not shrink KV to phase cap")
+    ids = ids + list(plain_tokens)
 toks, done, _ = eng.gen(ids, 64, " temperature=0")
 print("REQ3:", done, "| restored:", last("drafter back"), "| shrunk:", last("shrunk back"), flush=True)
 print("REQ3 offered (must be >0):", done and done["offered"], flush=True)

@@ -10487,7 +10487,7 @@ int main(int argc, char** argv) {
             return g_kv_cap_now >= target;
         };
         auto maybe_unload_drafter = [&]() {   // (between requests: the give-up counter only moves while one runs)
-            if (drafter && sctl.should_unload()) {
+            if (g_kv_phase_cap > 0 && g_kv_target > 0 && drafter && sctl.should_unload()) {
                 unload_drafter("probes");
                 // (the drafter's room, straight into the rows: the give-up ends the draft phase, and the
                 //  graphs' room came back with it - measured before anything records another one)
@@ -10905,8 +10905,9 @@ int main(int argc, char** argv) {
                     const bool restored = maybe_restore_drafter((int) ids.size() + max_new);
                     reset(), L = 0;
                     if (restored) {
-                        // (this request drafts after all: its source counts and its controller state taken anew)
-                        req_spec = spec_key != 1;
+                        // (refresh availability too: plain steps must keep the restored drafter's context current)
+                        spec_on = (drafter || g_lookup) && spec_path();
+                        req_spec = spec_on && spec_key != 1;
                         if (req_spec) {
                             lk.reset();
                             lk.append(ids.data(), ids.size());
@@ -11076,8 +11077,13 @@ int main(int argc, char** argv) {
                     // (the answer crosses the rows the draft phase holds: grown at this token boundary, the drafter
                     //  unloaded with them - its last use was the window that just ran)
                     if (drafter) unload_drafter("context");
-                    if (!kv_grow()) die("the K / V cache cannot grow to " + std::to_string(g_kv_target) +
-                                        " positions (out of VRAM) - a smaller --max-context, or IK2_KV_GROW=0");
+                    if (!kv_grow()) {
+                        // (rollback or partial growth kept valid rows: fail this answer, not serving)
+                        std::printf("ERR the answer passes the K / V rows this start can grow to (%d of %d)\n",
+                                    g_kv_cap_now, ctx);
+                        reason = "cancelled";
+                        break;   // (the normal epilogue emits DONE, including tokens already streamed)
+                    }
                 }
                 if (serve_maya && !req_spec && n_out && n_out % 32 == 0) stat_line(n_out, now());
                 const int tok = temp <= 0             ? greedy_tok

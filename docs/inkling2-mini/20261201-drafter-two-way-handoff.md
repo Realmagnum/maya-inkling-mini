@@ -10,6 +10,25 @@ Status: fixed-cap repeated handoff and targeted session-cache return passed on I
 | MS-004 | Restore/shrink cannot safely complete, or request is too large for phase cap | Do not run with an undersized cache or partially restored drafter. Keep a valid fallback state (grown KV without drafter, or an explicit request error); never silently spill KV into host RAM. | Scoped fault injection passed on the test GPU. `grow-new:all` forces every candidate growth size to fail: the old KV capacity/data are restored, the long request is rejected, and a subsequent short request completes without drafting. `shrink-new:all` fails reduced-tier allocations: rollback restores the old larger KV capacity (the rows are zeroed, since the request restarts at position zero), skips drafter restore, and the short request completes without drafting. Isolated fatal-path tests also injected failures into `grow-rollback:all` and `shrink-rollback:all`; both processes exited nonzero with the expected recovery-failure diagnostic and released the GPU. |
 | MS-005 | Draft KV data type is selected | Only implemented cache types are exposed; capacity calculations use actual per-position storage. Q4/Q8 KV must not be advertised as supported until kernels, quantization metadata/scales, and accuracy checks exist. | The engine rejects any `IK2_KV` other than `f16|fp16|fp8|e4m3` at startup and the planner uses the selected type's bytes per position (FP16 32 KiB, FP8 16 KiB); Q4/Q8 are documented as unsupported/theoretical and are not accepted. |
 
+## Review regressions (2026-12-03)
+
+- Probe-triggered unload is restricted to an active two-phase plan; `IK2_KV_GROW=0` or unset must retain the ordinary drafter even after losing probes.
+- Successful restore refreshes request speculation availability, including context/recurrent-state writes on plain decode steps (also when `spec=1` disables proposals).
+- A decode-time grow failure with successful rollback emits `ERR` and completes the current request with `DONE ... cancel`, preserving the serving process. Only rollback exhaustion is fatal.
+- The one-way acceptance harness explicitly sets `IK2_DRAFT_RELOAD=0`; auto-cap mode clears an inherited `IK2_DRAFT_KV_CAP`.
+
+Regression commands (from the repository root, with the local model/tokenizer paths or their CLI overrides):
+
+```powershell
+python tools/_repro_2way.py --fault-case grow-decode-rollback
+python tools/_repro_2way.py
+python tools/_repro_2way.py --probe-no-grow --max-context 180224 --probe-depth 162000
+```
+
+The decode rollback check disables EOS with `--eos -1`, streams exactly to the phase boundary with `spec=1`, asserts one capacity `ERR` followed by one `DONE ... cancel`, and sends another request to the same process. The repeated-cycle check restores during a plain `spec=1` request before continuing with drafting; this exercises plain context maintenance but positive offers alone are not a direct assertion of the drafter's internal KV contents. The opt-out check requires at least three natural failed probes; insufficient probe losses fail the check rather than count as a pass.
+
+Validation on the rebuilt RTX 4060 Ti executable (2026-12-03, IQ3_S, fixed 16K phase / 32K maximum): decode rollback passed after 63 streamed tokens, followed by a successful 16-token recovery request in the same process. The repeated-cycle check passed two grow/shrink/restore cycles, plain `spec=1` restore followed by drafting (12 offers), long-session cache return (`cached=20020`), and all three NIAH markers. These are targeted fixed-cap regressions, not a new 225K performance benchmark. The natural-probe opt-out run at max-context 180224 / depth 162000 was inconclusive: all three attempts produced zero failed-probe telemetry lines, so its required trigger was not reached and the harness correctly exited nonzero. No unload occurred, but this run does not establish opt-out behavior after losing probes; the eligibility guard was independently reviewed.
+
 Non-goals: changing the startup-advertised maximum context dynamically; automatic Q4/Q8 cache implementation.
 
 ## KV precision note

@@ -4,8 +4,9 @@
 Speaks the engine protocol directly (GEN / T / DONE on stdin / stdout, no server), so every
 line the engine prints is captured as it is: the plan's, the hand-off's and the growth's.
 
-The full phase, one start of the engine (defaults everywhere - the acceptance numbers the
-docs quote are with them):
+The full phase, one start of the engine (harness defaults - the acceptance numbers the
+docs quote are with them). IK2_DRAFT_RELOAD=0 is forced for this one-way check; the engine's
+normal default allows reversible reload:
 
   1. start with --max-context 225280 --drafting on: the drafter beside the model, the K / V
      rows planned at the draft phase's 165,888 (INFO kv_phase=1 ...), READY still 225,280;
@@ -261,9 +262,11 @@ def main():
 
     env = dict(os.environ)
     env.update({"IK2_KV": "fp8", "IK2_DRAFT_CTX": "16384", "IK2_KV_GROW": "1",
-                "IK2_DRAFT_UNLOAD_LOG": "1"})
+                "IK2_DRAFT_UNLOAD_LOG": "1", "IK2_DRAFT_RELOAD": "0"})
     if a.kv_cap > 0:
-        env["IK2_DRAFT_KV_CAP"] = str(a.kv_cap)   # (else the engine sizes the phase itself)
+        env["IK2_DRAFT_KV_CAP"] = str(a.kv_cap)
+    else:
+        env.pop("IK2_DRAFT_KV_CAP", None)   # the engine sizes the phase, not the parent env
     cmd = [a.exe, "--model", a.model, "--max-context", str(a.max_context), "--drafting", "on",
            "--draft", a.draft, "--chunk", "512", "--serve"]
     print(f"[check] starting: {' '.join(cmd)}", flush=True)
