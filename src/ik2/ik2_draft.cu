@@ -1166,13 +1166,40 @@ Staged* stage_out(Drafter* d, Staged* reuse) {
 Drafter* stage_in(Staged* s, cublasHandle_t blas, cudaStream_t stream) {
     if (!s || !s->d) return nullptr;
     Drafter* d = s->d;
+    size_t total = 0;
+    for (size_t n : s->sizes) total += n;
+    // (a staged buffer's old address mapped to its byte in the image; -1: outside every buffer)
+    auto off_of = [&](const void* p) -> ptrdiff_t {
+        for (size_t i = 0; i < s->old.size(); ++i)
+            if ((const uint8_t*) p >= s->old[i] && (const uint8_t*) p < s->old[i] + s->sizes[i])
+                return (ptrdiff_t) (s->offs[i] + ((const uint8_t*) p - s->old[i]));
+        return -1;
+    };
+    // (every device pointer the shell holds: one list for the check and the rebase, so they cannot disagree)
+    auto visit = [&](auto&& f) {
+        for (auto& l : d->L) {
+            f(l.in_norm), f(l.post_norm), f(l.dflare), f(l.q_norm), f(l.k_norm), f(l.k_norm_ctx);
+            for (DMat* m : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wkc, &l.wvc, &l.wgu, &l.wd}) f(m->bf), f(m->q), f(m->qd);
+            f(l.kc), f(l.vc), f(l.kc16), f(l.vc16), f(l.kc8), f(l.vc8);
+        }
+        f(d->ctx_tmp);
+        f(d->alpha), f(d->norm), f(d->mask), f(d->mk_dflare), f(d->rnn_b);
+        f(d->w1), f(d->rnn_w);
+        f(d->fold_w), f(d->fold_b), f(d->fold_q), f(d->fold_sc), f(d->fold_xs);
+        f(d->shortlist), f(d->shortlist_scores);
+        f(d->x), f(d->res), f(d->h), f(d->q), f(d->kk), f(d->vv), f(d->o), f(d->gu);
+        f(d->f_rnn), f(d->base), f(d->state), f(d->latent), f(d->proj), f(d->scratch), f(d->mix);
+        f(d->hb), f(d->hb2), f(d->rnn_in), f(d->x16);
+        f(d->pos), f(d->ctx_pos), f(d->toks), f(d->par);
+    };
+    // (the pointers checked before anything is allocated or changed: a broken image throws with no side effects,
+    //  and `s` stays a valid staged image that can be retried or destroyed)
+    bool bad = false;
+    visit([&](auto& p) { if (p && off_of(p) < 0) bad = true; });
+    if (bad) throw std::runtime_error("drafter: stage_in: a pointer outside the staged buffers");
     uint8_t* block = nullptr;
     int* new_h_out = nullptr;
     int* new_par_h = nullptr;
-    size_t total = 0;
-    for (size_t n : s->sizes) total += n;
-    // Complete every fallible allocation and transfer before rebasing the host shell's pointers. If an
-    // allocation/copy fails, `s` remains a valid staged image and can be retried or destroyed safely.
     try {
         if (total) cu(cudaMalloc(&block, total), "stage_in");
         if (total) {
@@ -1192,29 +1219,9 @@ Drafter* stage_in(Staged* s, cublasHandle_t blas, cudaStream_t stream) {
         if (new_par_h) (void) cudaFreeHost(new_par_h);
         throw;
     }
-    // (every device pointer rebased onto the block: each buffer's old address mapped to its slice)
-    auto at = [&](const void* p) -> uint8_t* {
-        if (!p) return nullptr;
-        for (size_t i = 0; i < s->old.size(); ++i)
-            if ((const uint8_t*) p >= s->old[i] && (const uint8_t*) p < s->old[i] + s->sizes[i])
-                return block + s->offs[i] + ((const uint8_t*) p - s->old[i]);
-        throw std::runtime_error("drafter: stage_in: a pointer outside the staged buffers");
-    };
-    auto R = [&](auto& p) { p = reinterpret_cast<std::decay_t<decltype(p)>>(at(p)); };
-    for (auto& l : d->L) {
-        R(l.in_norm), R(l.post_norm), R(l.dflare), R(l.q_norm), R(l.k_norm), R(l.k_norm_ctx);
-        for (DMat* m : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wkc, &l.wvc, &l.wgu, &l.wd}) R(m->bf), R(m->q), R(m->qd);
-        R(l.kc), R(l.vc), R(l.kc16), R(l.vc16), R(l.kc8), R(l.vc8);
-    }
-    R(d->ctx_tmp);
-    R(d->alpha), R(d->norm), R(d->mask), R(d->mk_dflare), R(d->rnn_b);
-    R(d->w1), R(d->rnn_w);
-    R(d->fold_w), R(d->fold_b), R(d->fold_q), R(d->fold_sc), R(d->fold_xs);
-    R(d->shortlist), R(d->shortlist_scores);
-    R(d->x), R(d->res), R(d->h), R(d->q), R(d->kk), R(d->vv), R(d->o), R(d->gu);
-    R(d->f_rnn), R(d->base), R(d->state), R(d->latent), R(d->proj), R(d->scratch), R(d->mix);
-    R(d->hb), R(d->hb2), R(d->rnn_in), R(d->x16);
-    R(d->pos), R(d->ctx_pos), R(d->toks), R(d->par);
+    visit([&](auto& p) {
+        if (p) p = reinterpret_cast<std::decay_t<decltype(p)>>(block + off_of(p));
+    });
     d->blas = blas, d->s = stream;
     if (new_h_out) d->h_out = new_h_out;
     if (new_par_h) d->par_h = new_par_h;

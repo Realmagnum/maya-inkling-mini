@@ -157,7 +157,7 @@ if a.fault_case in ("grow-rollback", "grow-rollback-fatal"):
         eng.proc.wait(timeout=30)
         require(done is None and eng.proc.returncode != 0,
                 "grow rollback exhaustion did not terminate the isolated test process")
-        require("rows held could not be" in Path("repro2way-engine.log").read_text(errors="replace"),
+        require("rows held could not be" in (ROOT / "repro2way-engine.log").read_text(errors="replace"),
                 "grow rollback exhaustion did not emit the fatal recovery diagnostic")
         print("GROW ROLLBACK EXHAUSTION FATAL-PATH PASS", flush=True)
         raise SystemExit(0)
@@ -227,7 +227,7 @@ if a.fault_case in ("shrink-rollback", "shrink-rollback-fatal"):
         eng.proc.wait(timeout=30)
         require(done is None and eng.proc.returncode != 0,
                 "shrink rollback exhaustion did not terminate the isolated test process")
-        require("prior cache could not be restored" in Path("repro2way-engine.log").read_text(errors="replace"),
+        require("prior cache could not be restored" in (ROOT / "repro2way-engine.log").read_text(errors="replace"),
                 "shrink rollback exhaustion did not emit the fatal recovery diagnostic")
         print("SHRINK ROLLBACK EXHAUSTION FATAL-PATH PASS", flush=True)
         raise SystemExit(0)
