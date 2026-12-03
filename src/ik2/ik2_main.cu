@@ -10284,7 +10284,11 @@ int main(int argc, char** argv) {
                     }
                 } catch (const std::exception& e) {
                     // (no pinned image: one-way for this process rather than a torn state or a terminated serve)
-                    if (g_drafter_staged) g_drafter_staged->d = nullptr;   // (the shell ends with the drafter below)
+                    if (g_drafter_staged) {
+                        g_drafter_staged->d = nullptr;   // (the shell ends with the drafter below)
+                        ik2::draft::destroy(g_drafter_staged);
+                        g_drafter_staged = nullptr;
+                    }
                     g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
                     ik2::draft::destroy(drafter);
                     drafter = nullptr;
@@ -10645,14 +10649,6 @@ int main(int argc, char** argv) {
                 return false;
             }
             g_drafter_staged->d = nullptr;   // (the block kept: the next hand-off's image buffer)
-            if (!g_head16_staged.empty()) {
-                g_draft_head16 = dalloc<uint16_t>(g_head16_staged.size());
-                CU(cudaMemcpy(g_draft_head16, g_head16_staged.data(), g_head16_staged.size() * 2,
-                              cudaMemcpyHostToDevice));
-                g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
-            } else if (M.out_w.q8) {
-                ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
-            }
             g_taps_ld = std::max(chunk, ik2::draft::kBlock);
             // (the engine-side buffers the restored drafter needs, allocated checkedly: a card that cannot hold
             //  them must not take the process down after the shrink - the restore is undone and serving goes on.
@@ -10667,45 +10663,67 @@ int main(int argc, char** argv) {
                     ok = false;
                     return nullptr;
                 }
-                own.push_back(p);
+                try {
+                    own.push_back(p);
+                } catch (...) {
+                    (void) cudaFree(p);
+                    throw;
+                }
                 return p;
             };
-            const bool head16 = ok && !g_head16_staged.empty();
-            if (ok && head16) g_draft_head16 = (uint16_t*) talloc(g_head16_staged.size() * 2);
-            if (ok) g_taps = (float*) talloc(sizeof(float) * (size_t) (g_final_tap + 1) * g_taps_ld * C);
-            if (ok) {
-                for (auto& Vi : M.V) {
-                    const size_t cc[4] = {KD, KD, C, C};
-                    for (int i = 0; ok && i < 4; ++i) {
-                        Vi.rec_old[i] = (float*) talloc(sizeof(float) * 3 * cc[i]);
-                        Vi.rec_x[i] = (float*) talloc(sizeof(float) * (size_t) ik2::draft::kBlock * cc[i]);
+            auto setup_check = [](cudaError_t e) {
+                if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+            };
+            const bool head16 = !g_head16_staged.empty();
+            try {
+                if (ok && head16) g_draft_head16 = (uint16_t*) talloc(g_head16_staged.size() * 2);
+                if (ok) g_taps = (float*) talloc(sizeof(float) * (size_t) (g_final_tap + 1) * g_taps_ld * C);
+                if (ok) {
+                    for (auto& Vi : M.V) {
+                        const size_t cc[4] = {KD, KD, C, C};
+                        for (int i = 0; ok && i < 4; ++i) {
+                            Vi.rec_old[i] = (float*) talloc(sizeof(float) * 3 * cc[i]);
+                            Vi.rec_x[i] = (float*) talloc(sizeof(float) * (size_t) ik2::draft::kBlock * cc[i]);
+                        }
                     }
                 }
-            }
-            if (ok && g_off && g_offs.wstage.empty() && !g_offs.pool.empty()) {
-                // (the verify window's staging pools, as the load made them: the tier gives the room back here)
-                std::vector<size_t> sizes;
-                for (int l = 0; l < c.n_layer; ++l) {
-                    const size_t sb = M.L[l].slot_bytes;
-                    if (std::find(sizes.begin(), sizes.end(), sb) == sizes.end()) sizes.push_back(sb);
+                if (ok && g_off && g_offs.wstage.empty() && !g_offs.pool.empty()) {
+                    // (the verify window's staging pools, as the load made them: the tier gives the room back here)
+                    std::vector<size_t> sizes;
+                    for (int l = 0; l < c.n_layer; ++l) {
+                        const size_t sb = M.L[l].slot_bytes;
+                        if (std::find(sizes.begin(), sizes.end(), sb) == sizes.end()) sizes.push_back(sb);
+                    }
+                    for (size_t sb : sizes) {
+                        k::OffStage st;
+                        st.sb = sb, st.n = kOffWin;
+                        st.data = (uint8_t*) talloc((size_t) kOffWin * sb);
+                        st.tag = (int*) talloc((size_t) kOffWin * 4);
+                        st.used = (uint32_t*) talloc((size_t) kOffWin * 4);
+                        st.hand = (int*) talloc(4);
+                        if (!ok) break;
+                        setup_check(cudaMemsetAsync(st.tag, 0xff, (size_t) kOffWin * 4, g_s));
+                        setup_check(cudaMemsetAsync(st.used, 0, (size_t) kOffWin * 4, g_s));
+                        setup_check(cudaMemsetAsync(st.hand, 0, 4, g_s));
+                        g_offs.wstage.push_back(st);
+                    }
+                    g_off_draft = ok;
                 }
-                for (size_t sb : sizes) {
-                    k::OffStage st;
-                    st.sb = sb, st.n = kOffWin;
-                    st.data = (uint8_t*) talloc((size_t) kOffWin * sb);
-                    st.tag = (int*) talloc((size_t) kOffWin * 4);
-                    st.used = (uint32_t*) talloc((size_t) kOffWin * 4);
-                    st.hand = (int*) talloc(4);
-                    if (!ok) break;
-                    CU(cudaMemsetAsync(st.tag, 0xff, (size_t) kOffWin * 4, g_s));
-                    CU(cudaMemsetAsync(st.used, 0, (size_t) kOffWin * 4, g_s));
-                    CU(cudaMemsetAsync(st.hand, 0, 4, g_s));
-                    g_offs.wstage.push_back(st);
+                if (ok && head16) {
+                    setup_check(cudaMemcpy(g_draft_head16, g_head16_staged.data(), g_head16_staged.size() * 2,
+                                           cudaMemcpyHostToDevice));
+                } else if (ok && M.out_w.q8) {
+                    ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
                 }
-                g_off_draft = ok;
+                if (ok) setup_check(cudaStreamSynchronize(g_s));
+            } catch (const std::exception& e) {
+                ok = false;
+                std::fprintf(stderr, "drafter restore setup failed: %s\n", e.what());
             }
             if (!ok) {
-                // (out of VRAM for the restore's own buffers: undo it whole, keep the phase tier, draft no more)
+                // (drain queued setup before freeing its buffers, including failures during host bookkeeping)
+                (void) cudaStreamSynchronize(g_s);
+                (void) cudaGetLastError();
                 for (void* p : own) (void) cudaFree(p);
                 for (auto& Vi : M.V)
                     for (int i = 0; i < 4; ++i) Vi.rec_old[i] = nullptr, Vi.rec_x[i] = nullptr;
@@ -10719,13 +10737,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 return false;
             }
-            if (head16) {
-                CU(cudaMemcpy(g_draft_head16, g_head16_staged.data(), g_head16_staged.size() * 2,
-                              cudaMemcpyHostToDevice));
-                g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
-            } else if (M.out_w.q8) {
-                ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
-            }
+            g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
             g_blk.ready = false;   // (its buffers were freed with the drafter: the first window takes them anew)
             g_spec_dead = false;
             g_lookup = g_lookup_staged;

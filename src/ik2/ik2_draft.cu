@@ -1131,29 +1131,47 @@ void destroy(Drafter* d) {
 Staged* stage_out(Drafter* d, Staged* reuse) {
     if (!d) return nullptr;
     cu(cudaStreamSynchronize(d->s), "stage_out");
-    auto* s = reuse ? reuse : new Staged;
-    s->d = d;
-    s->offs.clear(), s->sizes = d->mem_n, s->old.resize(d->mem.size());
+    // (until the copy succeeds the caller owns d; neither a fresh image nor reuse may own its shell)
+    std::unique_ptr<Staged> fresh(reuse ? nullptr : new Staged);
+    Staged* s = reuse ? reuse : fresh.get();
+    std::vector<size_t> offs, sizes = d->mem_n;
+    std::vector<const uint8_t*> old(d->mem.size());
+    offs.reserve(d->mem.size());
     size_t total = 0;
     for (size_t i = 0; i < d->mem.size(); ++i) {
-        s->offs.push_back(total);
-        s->old[i] = (const uint8_t*) d->mem[i];
+        offs.push_back(total);
+        old[i] = (const uint8_t*) d->mem[i];
         total += d->mem_n[i];
     }
-    if (s->bytes && s->bytes_n < total) {
-        cudaFreeHost(s->bytes);   // (a smaller image than this one: the block taken anew)
-        s->bytes = nullptr, s->bytes_n = 0;
+    struct Pending {
+        cudaStream_t stream;
+        uint8_t* bytes = nullptr;
+        bool copying = false;
+        ~Pending() {
+            // (a later enqueue can fail after earlier copies started: drain before freeing their destination)
+            if (copying) (void) cudaStreamSynchronize(stream);
+            if (bytes) (void) cudaFreeHost(bytes);
+        }
+    } pending{d->s};
+    uint8_t* image = s->bytes;
+    if (total && (!image || s->bytes_n < total)) {
+        cu(cudaHostAlloc((void**) &pending.bytes, total, cudaHostAllocPortable), "stage_out");
+        image = pending.bytes;   // (keep reuse's old block until this replacement has been filled)
     }
-    if (total && !s->bytes) {
-        s->bytes_n = total;
-        cu(cudaHostAlloc((void**) &s->bytes, total, cudaHostAllocPortable), "stage_out");
-    }
-    if (total > s->bytes_n) throw std::runtime_error("drafter: stage_out: the image grew past its block");
+    pending.copying = true;
     for (size_t i = 0; i < d->mem.size(); ++i)
         if (d->mem_n[i])
-            cu(cudaMemcpyAsync(s->bytes + s->offs[i], d->mem[i], d->mem_n[i],
+            cu(cudaMemcpyAsync(image + offs[i], d->mem[i], d->mem_n[i],
                                cudaMemcpyDeviceToHost, d->s), "stage_out");
     cu(cudaStreamSynchronize(d->s), "stage_out");
+    pending.copying = false;
+    // (no throwing operations below: publish the image and transfer the shell only on success)
+    s->offs.swap(offs), s->sizes.swap(sizes), s->old.swap(old);
+    if (pending.bytes) {
+        if (s->bytes) (void) cudaFreeHost(s->bytes);
+        s->bytes = pending.bytes, s->bytes_n = total;
+        pending.bytes = nullptr;
+    }
     for (void* p : d->mem) cudaFree(p);
     if (d->h_out) cudaFreeHost(d->h_out), d->h_out = nullptr;   // (taken anew at stage_in: rewritten each draft)
     if (d->par_h) cudaFreeHost(d->par_h), d->par_h = nullptr;
@@ -1162,6 +1180,8 @@ Staged* stage_out(Drafter* d, Staged* reuse) {
     d->graph_anchor = nullptr, d->graph_rows = 0, d->graph_vocab = 0;
     d->head_q8 = nullptr, d->head_q8d = nullptr;   // (the target's own: re-pointed by the caller)
     d->mem.clear(), d->mem_n.clear(), d->vram = 0;
+    s->d = d;
+    if (fresh) fresh.release();
     return s;
 }
 Drafter* stage_in(Staged* s, cublasHandle_t blas, cudaStream_t stream) {

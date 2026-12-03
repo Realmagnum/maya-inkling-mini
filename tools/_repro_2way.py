@@ -36,8 +36,8 @@ if a.fault_case == "grow-decode-rollback":
 if a.fault_case == "grow-partial":
     if not 16384 <= a.kv_cap < a.max_context - 5120:
         ap.error("grow-partial needs a fixed --kv-cap >= 16384 and --max-context > kv-cap + 5120")
-    if a.reload == "off":
-        ap.error("grow-partial restores the drafter: --reload on is required")
+    if a.reload == "off" or a.dwell > 0:
+        ap.error("grow-partial restores the drafter: --reload on and --dwell 0 are required")
 sys.path.insert(0, str(ROOT / "tools"))
 import strata_tokenizer as ST
 from ik2_check_unload import Engine, ids_tokens
@@ -60,6 +60,7 @@ elif a.fault_case in ("shrink-rollback", "shrink-rollback-fatal"):
     env["IK2_TEST_KV_ALLOC_FAIL"] = "shrink-new:all"
     if a.fault_case == "shrink-rollback-fatal":
         env["IK2_TEST_KV_ALLOC_FAIL"] += ",shrink-rollback:all"
+env.pop("IK2_TEST_KV_GROW_CAP", None)  # inherited test limits must not affect other cases
 if a.fault_case == "grow-partial":
     env.pop("IK2_TEST_KV_ALLOC_FAIL", None)   # (this case limits capacity, it does not fail allocations)
     env["IK2_TEST_KV_GROW_CAP"] = str(a.kv_cap + 4096)
@@ -237,6 +238,10 @@ if long_target <= phase_cap:
     eng.close()
     raise SystemExit(0)
 gib, _ = ids_tokens(tok, long_target, 2)
+if a.fault_case == "grow-partial":
+    require(len(gib) > phase_cap and len(gib) + 64 + 1 + 24 < phase_cap + 4096,
+            "partial-growth prompt and cached-return output budgets must fit the achieved tier")
+req2_mark = len(eng.seen)
 toks, done, _ = eng.gen(gib, 64, " temperature=0")
 long_answer = list(toks or [])
 print("REQ2:", done, "| staged:", last("image kept"), "| grown:", last("grown to"), flush=True)
@@ -262,20 +267,69 @@ if a.fault_case in ("grow-rollback", "grow-rollback-fatal"):
 if a.fault_case == "grow-partial":
     partial = a.kv_cap + 4096
     require(done is not None, "a request that fits the partial growth was refused")
-    require(last(f"K / V cache grown to {partial}") is not None,
+    req2 = eng.seen[req2_mark:]
+    require(any(f"K / V cache grown to {partial}" in line for line in req2),
             f"KV did not stop at the partial tier ({partial})")
-    require(last("short of the context") is not None, "partial growth was not reported as short of the context")
+    require(any("short of the context" in line for line in req2),
+            "partial growth was not reported as short of the context")
     too_long, _ = ids_tokens(tok, a.max_context - 256, 772)
+    too_long_mark = len(eng.seen)
     _, refused, _ = eng.gen(too_long, 16, " temperature=0")
     require(refused is None, "a prompt past the achieved partial tier was not refused")
-    require(last("prompt passes the K / V rows") is not None, "partial tier refusal was not reported")
+    require(any(line.startswith("ERR") and "passes the K / V rows" in line
+                for line in eng.seen[too_long_mark:]),
+            "partial tier refusal was not reported by the refused request")
     ids, _ = ids_tokens(tok, 1500, 771)
+    shrink_mark = len(eng.seen)
     _, sd, _ = eng.gen(ids, 64, " temperature=0")
     require(sd is not None and sd["offered"] > 0, "restore after partial growth did not resume drafting")
-    require(last(f"shrunk back to the phase's {phase_cap}") is not None,
+    require(any(f"shrunk back to the phase's {phase_cap}" in line for line in eng.seen[shrink_mark:]),
             "KV did not shrink back after partial growth")
+
+    # Return to the long conversation only after shrinking. A prior request's growth log
+    # must not satisfy this check: stash_take needs rows beyond the phase cap right now.
+    suffix, _ = ids_tokens(tok, 32, 773)
+    returned = gib + long_answer + suffix[:1]
+    require(len(returned) + 24 < partial, "cached partial-tier return has insufficient output headroom")
+    cache_mark = len(eng.seen)
+    _, cached_done, cache_lines = eng.gen(returned, 24, " temperature=0")
+    print("PARTIAL CACHE RETURN:", cached_done, flush=True)
+    require(cached_done is not None and cached_done["cached"] >= len(gib),
+            "partial-tier long prefix did not return from session cache after shrink")
+    require(any(f"K / V cache grown to {partial}" in line for line in eng.seen[cache_mark:]),
+            "cached partial-tier request did not grow KV before restoring its prefix")
+    require(not any(line.startswith("ERR") for line in cache_lines), "cached partial-tier return emitted ERR")
+
+    # Restore/shrink again so the next request can cross the cap during decode, not prefill.
+    short_ids, _ = ids_tokens(tok, 1500, 774)
+    shrink_mark = len(eng.seen)
+    _, sd, _ = eng.gen(short_ids, 64, " temperature=0")
+    require(sd is not None and sd["offered"] > 0 and
+            any(f"shrunk back to the phase's {phase_cap}" in line for line in eng.seen[shrink_mark:]),
+            "partial cache return did not permit a second drafter restore and KV shrink")
+    near_cap, _ = ids_tokens(tok, phase_cap, 775)
+    near_cap = near_cap[:phase_cap - 64]
+    require(len(near_cap) == phase_cap - 64, "could not build exact partial-growth decode prompt")
+    forced_ids = (tok.encode(" ordinary") * 128)[:128]
+    require(len(forced_ids) == 128 and len(near_cap) + len(forced_ids) < partial,
+            "forced decode output must cross the phase cap but fit the achieved partial tier")
+    forced = ",".join(str(t) for t in forced_ids)
+    decode_mark = len(eng.seen)
+    decoded, decode_done, decode_lines = eng.gen(
+        near_cap, 128, f" temperature=0 spec=1 starts={forced}", timeout=600)
+    print("PARTIAL DECODE:", decode_done, "| streamed:", len(decoded or []), flush=True)
+    require(decode_done is not None and decode_done["reason"] == "length" and
+            decode_done["n_out"] == 128 and decoded == forced_ids and decode_done["offered"] == 0,
+            "decode did not finish its forced output across the phase cap within the partial tier")
+    decode_request = eng.seen[decode_mark:]
+    require(any("drafter unloaded" in line and "reason=context" in line for line in decode_request) and
+            any(f"K / V cache grown to {partial}" in line for line in decode_request) and
+            any("short of the context" in line for line in decode_request),
+            "decode boundary did not unload and commit the achieved partial tier")
+    require(not any(line.startswith("ERR") for line in decode_lines) and eng.proc.poll() is None,
+            "partial decode growth left serving unhealthy")
     eng.close()
-    print("PARTIAL GROWTH PASS", flush=True)
+    print("PARTIAL GROWTH PASS (prompt, cached return, decode)", flush=True)
     raise SystemExit(0)
 require(done is not None, "long request failed")
 if a.reload == "on":

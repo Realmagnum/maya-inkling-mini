@@ -42,6 +42,14 @@ An external read-only review of `45dca0b..22e152f` found one blocker and three m
 
 Remaining gaps, stated rather than hidden: the probe-loss opt-out path has no deterministic trigger (the natural-probe run produced no failed probes and is reported as inconclusive); no test asserts the drafter's internal context rows after a plain restore (only that drafting resumes); and the offload-path cycle is covered by a forced `IK2_OFF=1` run rather than part of the default suite.
 
+### Restore transaction hardening (2026-12-03, second iteration)
+
+The restore's engine-side buffers (FP16 head, taps, records, offload window staging) now have one explicit owner inside a caught transaction: any CUDA setup error or host-allocation exception rolls the whole restore back, frees every owned buffer, drops the host image, keeps the phase-sized KV tier and continues serving without drafting. A head allocation failure no longer reaches the process-wide fatal allocator, and a later failure can no longer leak the head. `stage_out` owns a fresh image and any replacement pinned block until the copy has completed, so a pinned-allocation or copy failure leaves the caller's live drafter and the reused shell intact.
+
+`tools/test_ik2_handoff_failures.py` extracts `stage_out`, the `Staged` definition and the restore transaction verbatim from the sources and compiles them against a fake CUDA layer, injecting a failure at every host allocation, CUDA allocation and CUDA call. It asserts no leaks, no double frees, caller ownership after failure, pointer rebasing after success, and the target-only fallback. The restore case first runs without a fault to count the transaction's CUDA calls, then fails each one in turn; the staging cases likewise drive their own measured allocation/CUDA call counts, so a newly added step cannot silently go untested. This is a CPU-only check; it does not exercise the real driver, so GPU regressions remain the behavioural evidence.
+
+`--fault-case grow-partial` now also covers a cached long-prefix return within the achieved tier and a deterministic `starts=` decode that crosses the phase cap, both requiring the growth evidence to come from that same request. Every partial-growth assertion is scoped to its own request's log slice, so an earlier request's growth or refusal cannot satisfy a later check.
+
 Non-goals: changing the startup-advertised maximum context dynamically; automatic Q4/Q8 cache implementation.
 
 ## KV precision note
