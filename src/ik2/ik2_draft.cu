@@ -23,6 +23,7 @@ static inline ssize_t pread(int fd, void* buf, size_t count, int64_t offset) {
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1168,11 +1169,15 @@ Drafter* stage_in(Staged* s, cublasHandle_t blas, cudaStream_t stream) {
     Drafter* d = s->d;
     size_t total = 0;
     for (size_t n : s->sizes) total += n;
-    // (a staged buffer's old address mapped to its byte in the image; -1: outside every buffer)
+    // (a staged buffer's old address mapped to its byte in the image; -1: outside every buffer.  Integer
+    //  addresses: the buffers are unrelated allocations, and after stage_out they are freed, so pointer
+    //  relational comparison would be undefined behaviour)
     auto off_of = [&](const void* p) -> ptrdiff_t {
-        for (size_t i = 0; i < s->old.size(); ++i)
-            if ((const uint8_t*) p >= s->old[i] && (const uint8_t*) p < s->old[i] + s->sizes[i])
-                return (ptrdiff_t) (s->offs[i] + ((const uint8_t*) p - s->old[i]));
+        const uintptr_t a = (uintptr_t) p;
+        for (size_t i = 0; i < s->old.size(); ++i) {
+            const uintptr_t lo = (uintptr_t) s->old[i], hi = lo + s->sizes[i];
+            if (a >= lo && a < hi) return (ptrdiff_t) (s->offs[i] + (a - lo));
+        }
         return -1;
     };
     // (every device pointer the shell holds: one list for the check and the rebase, so they cannot disagree)

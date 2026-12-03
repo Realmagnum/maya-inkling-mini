@@ -9504,6 +9504,9 @@ int main(int argc, char** argv) {
             sn.pos = s.pos;
             snap_copy(sn, false);   // (the convs' histories and the windows, as a snapshot of this session's)
             if (drafter) ik2::draft::load_context(drafter, s.pos, s.draft);
+            if (drafter && s.draft.empty())   // (saved while the drafter was staged: its records cannot be rebuilt here)
+                std::fprintf(stderr, "session cache: took up %d tokens with no drafter context; drafts may be weaker\n",
+                             s.pos);
             hist = std::move(s.tok);
             hist_sig = std::move(s.sig);
             last.clear();
@@ -10271,12 +10274,21 @@ int main(int argc, char** argv) {
             } else if (reload_on) {
                 // (aside into pinned host RAM, not destroyed: a short session later brings it back in a
                 //  fraction of a second - the block kept over cycles, as the first one asked the host for it)
-                g_drafter_staged = ik2::draft::stage_out(drafter, g_drafter_staged);
-                g_lookup_staged = g_lookup;
-                if (g_draft_head16) {
-                    g_head16_staged.resize((size_t) c.n_rows * C);
-                    CU(cudaMemcpy(g_head16_staged.data(), g_draft_head16, g_head16_staged.size() * 2,
-                                  cudaMemcpyDeviceToHost));
+                try {
+                    g_drafter_staged = ik2::draft::stage_out(drafter, g_drafter_staged);
+                    g_lookup_staged = g_lookup;
+                    if (g_draft_head16) {
+                        g_head16_staged.resize((size_t) c.n_rows * C);
+                        CU(cudaMemcpy(g_head16_staged.data(), g_draft_head16, g_head16_staged.size() * 2,
+                                      cudaMemcpyDeviceToHost));
+                    }
+                } catch (const std::exception& e) {
+                    // (no pinned image: one-way for this process rather than a torn state or a terminated serve)
+                    if (g_drafter_staged) g_drafter_staged->d = nullptr;   // (the shell ends with the drafter below)
+                    g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
+                    ik2::draft::destroy(drafter);
+                    drafter = nullptr;
+                    std::printf("NOTE maya-ik2: drafter staging failed (%s); unloaded without a host image\n", e.what());
                 }
             } else {
                 ik2::draft::destroy(drafter);
@@ -10300,15 +10312,6 @@ int main(int argc, char** argv) {
                 g_offs.wstage.clear();
                 g_off_draft = false;
             }
-            // (its rings go with the staging: a restore builds both anew, so keeping them would only leak the
-            //  events and grow the hand lists once a cycle)
-            if (!g_offs.ring_free.empty() || !g_offs.ring_full.empty()) {
-                for (auto& v : g_offs.ring_free)
-                    for (cudaEvent_t e : v) cudaEventDestroy(e);
-                for (auto& v : g_offs.ring_full)
-                    for (cudaEvent_t e : v) cudaEventDestroy(e);
-                g_offs.ring_free.clear(), g_offs.ring_full.clear(), g_offs.ring_hand.clear();
-            }
             if (g_blk.ready) {   // (the block path's buffers: a window never runs again - its records are freed)
                 CU(cudaFreeHost(g_blk.emb_h));
                 CU(cudaFreeHost(g_blk.pos_h));
@@ -10327,10 +10330,11 @@ int main(int argc, char** argv) {
             size_t fr = 0, tot = 0;
             use_dev(0);
             CU(mem_info(&fr, &tot));
+            const bool staged = g_drafter_staged && g_drafter_staged->d;
             std::printf("NOTE maya-ik2: drafter unloaded (%.2f GiB freed, reason=%s)%s\n", was / 1073741824.0, why,
-                        g_drafter_staged ? "; its image kept in host RAM - a short session brings it back" : "");
+                        staged ? "; its image kept in host RAM - a short session brings it back" : "");
             std::printf("INFO draft_state=%s kv_cap=%d vram_free=%zu unload_reason=%s failed_probes=%llu\n",
-                        g_drafter_staged ? "staged" : "unloaded", g_kv_cap_now, fr >> 20, why,
+                        staged ? "staged" : "unloaded", g_kv_cap_now, fr >> 20, why,
                         (unsigned long long) sctl.failed_probes);
             std::fflush(stdout);
         };
@@ -10341,6 +10345,9 @@ int main(int argc, char** argv) {
         auto kv_grow = [&]() -> bool {
             const int target = g_kv_target;
             if (target <= 0 || target <= g_kv_cap_now) return true;   // (not this start's plan, or grown already)
+            int attempt = target;   // (tests: a card that fits only part of the way - the need stays `target`)
+            if (const char* tc = getenv("IK2_TEST_KV_GROW_CAP"))
+                attempt = std::min(target, std::max(g_kv_cap_now + 8, std::atoi(tc)));
             const int pos = (int) hist.size();
             const size_t row_b = (size_t) KD * (g_kv_fp8 ? 1 : 2);
             int n_full = 0;
@@ -10360,10 +10367,12 @@ int main(int argc, char** argv) {
                 if (M.L[Vi.l].sliding) continue;
                 uint8_t* ok = g_kv_fp8 ? Vi.kc8 : (uint8_t*) Vi.kc;
                 uint8_t* ov = g_kv_fp8 ? Vi.vc8 : (uint8_t*) Vi.vc;
-                CU(cudaMemcpy(host.data() + h_at, ok, (size_t) pos * row_b, cudaMemcpyDeviceToHost));
-                h_at += (size_t) pos * row_b;
-                CU(cudaMemcpy(host.data() + h_at, ov, (size_t) pos * row_b, cudaMemcpyDeviceToHost));
-                h_at += (size_t) pos * row_b;
+                if (pos > 0) {   // (a first request long past the phase: no rows of the old session to carry)
+                    CU(cudaMemcpy(host.data() + h_at, ok, (size_t) pos * row_b, cudaMemcpyDeviceToHost));
+                    h_at += (size_t) pos * row_b;
+                    CU(cudaMemcpy(host.data() + h_at, ov, (size_t) pos * row_b, cudaMemcpyDeviceToHost));
+                    h_at += (size_t) pos * row_b;
+                }
                 old.push_back(ok), old.push_back(ov);
             }
             CU(cudaStreamSynchronize(g_s));
@@ -10374,7 +10383,7 @@ int main(int argc, char** argv) {
             // (the size the card really holds, taken row by row: the free figures move with the driver's own
             //  batching on Windows, so the rows are asked for and walked down to what fits - every last one)
             std::vector<uint8_t*> nv_all;
-            int tgt = target;
+            int tgt = attempt;
             while (tgt > g_kv_cap_now + 8) {
                 nv_all.clear();
                 size_t row_bytes = (size_t) tgt * KD * (g_kv_fp8 ? 1 : 2);
@@ -10428,10 +10437,12 @@ int main(int argc, char** argv) {
                     if (M.L[Vi.l].sliding) continue;
                     uint8_t* nk = back_all[v_at2++];
                     uint8_t* nv = back_all[v_at2++];
-                    CU(cudaMemcpy(nk, host.data() + h_at3, (size_t) pos * row_b, cudaMemcpyHostToDevice));
-                    CU(cudaMemcpy(nv, host.data() + h_at3 + (size_t) pos * row_b, (size_t) pos * row_b,
-                                  cudaMemcpyHostToDevice));
-                    h_at3 += 2 * (size_t) pos * row_b;
+                    if (pos > 0) {
+                        CU(cudaMemcpy(nk, host.data() + h_at3, (size_t) pos * row_b, cudaMemcpyHostToDevice));
+                        CU(cudaMemcpy(nv, host.data() + h_at3 + (size_t) pos * row_b, (size_t) pos * row_b,
+                                      cudaMemcpyHostToDevice));
+                        h_at3 += 2 * (size_t) pos * row_b;
+                    }
                     if (g_kv_fp8) Vi.kc8 = nk, Vi.vc8 = nv;
                     else Vi.kc = (uint16_t*) nk, Vi.vc = (uint16_t*) nv;
                     Vi.kv_cap = back;
@@ -10461,10 +10472,12 @@ int main(int argc, char** argv) {
                 if (M.L[Vi.l].sliding) continue;   // (a sliding layer's ring stays the size it was)
                 uint8_t* nk = nv_all[v_at++];
                 uint8_t* nv = nv_all[v_at++];
-                CU(cudaMemcpy(nk, host.data() + h_at2, (size_t) pos * row_b, cudaMemcpyHostToDevice));
-                CU(cudaMemcpy(nv, host.data() + h_at2 + (size_t) pos * row_b, (size_t) pos * row_b,
-                              cudaMemcpyHostToDevice));
-                h_at2 += 2 * (size_t) pos * row_b;
+                if (pos > 0) {
+                    CU(cudaMemcpy(nk, host.data() + h_at2, (size_t) pos * row_b, cudaMemcpyHostToDevice));
+                    CU(cudaMemcpy(nv, host.data() + h_at2 + (size_t) pos * row_b, (size_t) pos * row_b,
+                                  cudaMemcpyHostToDevice));
+                    h_at2 += 2 * (size_t) pos * row_b;
+                }
                 if (g_kv_fp8) Vi.kc8 = nk, Vi.vc8 = nv;
                 else Vi.kc = (uint16_t*) nk, Vi.vc = (uint16_t*) nv;
                 Vi.kv_cap = tgt;
@@ -10641,15 +10654,35 @@ int main(int argc, char** argv) {
                 ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
             }
             g_taps_ld = std::max(chunk, ik2::draft::kBlock);
-            g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * C);
-            for (auto& Vi : M.V) {
-                const size_t cc[4] = {KD, KD, C, C};
-                for (int i = 0; i < 4; ++i) {
-                    Vi.rec_old[i] = dalloc<float>(3 * cc[i]);
-                    Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
+            // (the engine-side buffers the restored drafter needs, allocated checkedly: a card that cannot hold
+            //  them must not take the process down after the shrink - the restore is undone and serving goes on.
+            //  The offload path's token rings are the load's, untouched here: only its verify-window staging is
+            //  rebuilt, and no ring is created for it - the window path uses wstage alone.)
+            std::vector<void*> own;
+            bool ok = true;
+            auto talloc = [&](size_t bytes) -> void* {
+                void* p = nullptr;
+                if (cudaMalloc(&p, std::max<size_t>(1, bytes)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false;
+                    return nullptr;
+                }
+                own.push_back(p);
+                return p;
+            };
+            const bool head16 = ok && !g_head16_staged.empty();
+            if (ok && head16) g_draft_head16 = (uint16_t*) talloc(g_head16_staged.size() * 2);
+            if (ok) g_taps = (float*) talloc(sizeof(float) * (size_t) (g_final_tap + 1) * g_taps_ld * C);
+            if (ok) {
+                for (auto& Vi : M.V) {
+                    const size_t cc[4] = {KD, KD, C, C};
+                    for (int i = 0; ok && i < 4; ++i) {
+                        Vi.rec_old[i] = (float*) talloc(sizeof(float) * 3 * cc[i]);
+                        Vi.rec_x[i] = (float*) talloc(sizeof(float) * (size_t) ik2::draft::kBlock * cc[i]);
+                    }
                 }
             }
-            if (g_off && g_offs.wstage.empty() && !g_offs.pool.empty()) {
+            if (ok && g_off && g_offs.wstage.empty() && !g_offs.pool.empty()) {
                 // (the verify window's staging pools, as the load made them: the tier gives the room back here)
                 std::vector<size_t> sizes;
                 for (int l = 0; l < c.n_layer; ++l) {
@@ -10659,22 +10692,39 @@ int main(int argc, char** argv) {
                 for (size_t sb : sizes) {
                     k::OffStage st;
                     st.sb = sb, st.n = kOffWin;
-                    st.data = dalloc<uint8_t>((size_t) kOffWin * sb);
-                    st.tag = dalloc<int>(kOffWin);
-                    st.used = dalloc<uint32_t>(kOffWin);
-                    st.hand = dalloc<int>(1);
+                    st.data = (uint8_t*) talloc((size_t) kOffWin * sb);
+                    st.tag = (int*) talloc((size_t) kOffWin * 4);
+                    st.used = (uint32_t*) talloc((size_t) kOffWin * 4);
+                    st.hand = (int*) talloc(4);
+                    if (!ok) break;
                     CU(cudaMemsetAsync(st.tag, 0xff, (size_t) kOffWin * 4, g_s));
                     CU(cudaMemsetAsync(st.used, 0, (size_t) kOffWin * 4, g_s));
                     CU(cudaMemsetAsync(st.hand, 0, 4, g_s));
                     g_offs.wstage.push_back(st);
-                    std::vector<cudaEvent_t> a(kOffWin), b(kOffWin);
-                    for (int i = 0; i < kOffWin; ++i) {
-                        CU(cudaEventCreateWithFlags(&a[i], cudaEventDisableTiming));
-                        CU(cudaEventCreateWithFlags(&b[i], cudaEventDisableTiming));
-                    }
-                    g_offs.ring_free.push_back(a), g_offs.ring_full.push_back(b), g_offs.ring_hand.push_back(0);
                 }
-                g_off_draft = true;
+                g_off_draft = ok;
+            }
+            if (!ok) {
+                // (out of VRAM for the restore's own buffers: undo it whole, keep the phase tier, draft no more)
+                for (void* p : own) (void) cudaFree(p);
+                for (auto& Vi : M.V)
+                    for (int i = 0; i < 4; ++i) Vi.rec_old[i] = nullptr, Vi.rec_x[i] = nullptr;
+                g_taps = nullptr, g_draft_head16 = nullptr, g_offs.wstage.clear(), g_off_draft = false;
+                ik2::draft::destroy(drafter), drafter = nullptr;
+                if (g_drafter_staged) ik2::draft::destroy(g_drafter_staged), g_drafter_staged = nullptr;
+                g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
+                g_spec_dead = true;
+                std::printf("NOTE maya-ik2: drafter restore buffers did not fit; the image dropped - continuing "
+                            "without drafting in the phase KV tier\n");
+                std::fflush(stdout);
+                return false;
+            }
+            if (head16) {
+                CU(cudaMemcpy(g_draft_head16, g_head16_staged.data(), g_head16_staged.size() * 2,
+                              cudaMemcpyHostToDevice));
+                g_head16_staged.clear(), g_head16_staged.shrink_to_fit();
+            } else if (M.out_w.q8) {
+                ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
             }
             g_blk.ready = false;   // (its buffers were freed with the drafter: the first window takes them anew)
             g_spec_dead = false;
@@ -10847,7 +10897,8 @@ int main(int argc, char** argv) {
                     for (auto& sn : snaps) sn.pos = -1;
                     if (it->pos > g_kv_cap_now) {
                         if (drafter) unload_drafter("context");
-                        if (!kv_grow()) {
+                        // (a partial growth that still covers the session is a success: compare the need, not the target)
+                        if (!kv_grow() && it->pos > g_kv_cap_now) {
                             std::printf("ERR cached session needs %d K/V rows, this card grew only to %d\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
                                         it->pos, g_kv_cap_now, ids.size());
                             std::fflush(stdout);
@@ -10882,7 +10933,7 @@ int main(int argc, char** argv) {
                     const int sp = snaps[best].pos;
                     if (sp > g_kv_cap_now) {
                         if (drafter) unload_drafter("context");
-                        if (!kv_grow()) {
+                        if (!kv_grow() && sp > g_kv_cap_now) {
                             std::printf("ERR cached snapshot needs %d K/V rows, this card grew only to %d\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
                                         sp, g_kv_cap_now, ids.size());
                             std::fflush(stdout);
@@ -11077,8 +11128,9 @@ int main(int argc, char** argv) {
                     // (the answer crosses the rows the draft phase holds: grown at this token boundary, the drafter
                     //  unloaded with them - its last use was the window that just ran)
                     if (drafter) unload_drafter("context");
-                    if (!kv_grow()) {
-                        // (rollback or partial growth kept valid rows: fail this answer, not serving)
+                    // (a partial growth that still leaves the next token a row is enough: the target is the bound)
+                    if (!kv_grow() && (int) hist.size() + 1 > g_kv_cap_now) {
+                        // (rollback kept valid rows: fail this answer, not serving)
                         std::printf("ERR the answer passes the K / V rows this start can grow to (%d of %d)\n",
                                     g_kv_cap_now, ctx);
                         reason = "cancelled";

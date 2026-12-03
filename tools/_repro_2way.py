@@ -19,9 +19,9 @@ ap.add_argument("--probe-no-grow", action="store_true",
                 help="exercise natural probe losses with IK2_KV_GROW=0 and assert no unload")
 ap.add_argument("--probe-depth", type=int, default=162000, help="deep prompt length for probe-trigger testing")
 ap.add_argument("--cache-return-only", action="store_true", help="validate return of the long session cache prefix")
-ap.add_argument("--fault-case", choices=["grow-rollback", "grow-decode-rollback", "shrink-rollback",
+ap.add_argument("--fault-case", choices=["grow-rollback", "grow-decode-rollback", "grow-partial", "shrink-rollback",
                                         "grow-rollback-fatal", "shrink-rollback-fatal"],
-                help="inject scoped KV allocation failure (grow-decode-rollback disables EOS)")
+                help="inject scoped KV allocation failure/limit (grow-decode-rollback disables EOS)")
 a = ap.parse_args()
 if a.fault_case:
     if a.plan_only or a.probe_only or a.probe_no_grow or a.cache_return_only or a.expect_no_restore:
@@ -33,6 +33,11 @@ if a.fault_case == "grow-decode-rollback":
         ap.error("grow-decode-rollback needs a fixed --kv-cap >= 16384 and --max-context > kv-cap + 128")
     if a.plan_only or a.probe_only or a.probe_no_grow or a.cache_return_only or a.expect_no_restore:
         ap.error("grow-decode-rollback cannot be combined with other targeted test modes")
+if a.fault_case == "grow-partial":
+    if not 16384 <= a.kv_cap < a.max_context - 5120:
+        ap.error("grow-partial needs a fixed --kv-cap >= 16384 and --max-context > kv-cap + 5120")
+    if a.reload == "off":
+        ap.error("grow-partial restores the drafter: --reload on is required")
 sys.path.insert(0, str(ROOT / "tools"))
 import strata_tokenizer as ST
 from ik2_check_unload import Engine, ids_tokens
@@ -55,6 +60,9 @@ elif a.fault_case in ("shrink-rollback", "shrink-rollback-fatal"):
     env["IK2_TEST_KV_ALLOC_FAIL"] = "shrink-new:all"
     if a.fault_case == "shrink-rollback-fatal":
         env["IK2_TEST_KV_ALLOC_FAIL"] += ",shrink-rollback:all"
+if a.fault_case == "grow-partial":
+    env.pop("IK2_TEST_KV_ALLOC_FAIL", None)   # (this case limits capacity, it does not fail allocations)
+    env["IK2_TEST_KV_GROW_CAP"] = str(a.kv_cap + 4096)
 env["IK2_DRAFT_RELOAD"] = "1" if a.reload == "on" else "0"
 if a.kv_cap > 0:
     env["IK2_DRAFT_KV_CAP"] = str(a.kv_cap)
@@ -114,8 +122,10 @@ if a.fault_case == "grow-decode-rollback":
     toks, failed, mid = eng.gen(near_cap, 128, f" temperature=0 spec=1 starts={forced}", timeout=600)
     print("DECODE ROLLBACK:", failed, "| streamed:", len(toks or []), flush=True)
     require(failed is None, "injected decode growth failure unexpectedly completed")
-    require(len(toks or []) == phase_cap - 1 - len(near_cap),
-            "decode failure did not occur after streaming to the phase-cap boundary")
+    # The guard may use the last free row before it refuses (cap - 1 - len is the old boundary): both are safe,
+    # one more than the other is what the last-row check allows.
+    require(len(toks or []) in (phase_cap - 1 - len(near_cap), phase_cap - len(near_cap)),
+            "decode failure did not occur at the phase-cap boundary")
     require(any(line.startswith("ERR the answer passes the K / V rows") for line in mid),
             "missing decode-specific capacity ERR (a prefill rejection is not this regression)")
     # Engine.gen drains the ERR's trailing DONE but does not return it. Check the captured
@@ -249,6 +259,24 @@ if a.fault_case in ("grow-rollback", "grow-rollback-fatal"):
     eng.close()
     print("GROW ALLOCATION ROLLBACK PASS", flush=True)
     raise SystemExit(0)
+if a.fault_case == "grow-partial":
+    partial = a.kv_cap + 4096
+    require(done is not None, "a request that fits the partial growth was refused")
+    require(last(f"K / V cache grown to {partial}") is not None,
+            f"KV did not stop at the partial tier ({partial})")
+    require(last("short of the context") is not None, "partial growth was not reported as short of the context")
+    too_long, _ = ids_tokens(tok, a.max_context - 256, 772)
+    _, refused, _ = eng.gen(too_long, 16, " temperature=0")
+    require(refused is None, "a prompt past the achieved partial tier was not refused")
+    require(last("prompt passes the K / V rows") is not None, "partial tier refusal was not reported")
+    ids, _ = ids_tokens(tok, 1500, 771)
+    _, sd, _ = eng.gen(ids, 64, " temperature=0")
+    require(sd is not None and sd["offered"] > 0, "restore after partial growth did not resume drafting")
+    require(last(f"shrunk back to the phase's {phase_cap}") is not None,
+            "KV did not shrink back after partial growth")
+    eng.close()
+    print("PARTIAL GROWTH PASS", flush=True)
+    raise SystemExit(0)
 require(done is not None, "long request failed")
 if a.reload == "on":
     require(last("image kept") is not None, "drafter image was not staged")
@@ -259,6 +287,8 @@ if a.reload == "off":
     _, done, _ = eng.gen(ids, 64, " temperature=0")
     require(done is not None and done["offered"] == 0, "reload=0 unexpectedly drafted")
     require(last("drafter back from host RAM") is None, "reload=0 unexpectedly restored the drafter")
+    require(last("image kept") is None and last("draft_state=staged") is None,
+            "reload=0 unexpectedly staged the drafter image")
     eng.close()
     print("ONE-WAY RELOAD DISABLED PASS", flush=True)
     raise SystemExit(0)
@@ -334,30 +364,39 @@ require(done is not None and done["offered"] > 0, "short session did not resume 
 require(last("drafter back from host RAM") is not None, "drafter was not restored from host RAM")
 require(last(f"shrunk back to the phase's {phase_cap}") is not None, "KV did not shrink to phase cap")
 
-# 4) a long one again: re-unload (context) + re-grow
+# 4) a long one again: re-unload (context) + re-grow.  Each cycle's evidence is sliced by `mark`:
+# a line from the first cycle must not satisfy the second cycle's assertion.
 ids, codes = ids_tokens(tok, long_target, 88)
+mark4 = len(eng.seen)
 toks, done, _ = eng.gen(ids, 64, " temperature=0")
 gib_again = ids
 long_answer_again = list(toks or [])
+fourth = eng.seen[mark4:]
 print("REQ4:", done, "| staged again:", last("image kept"), "| grown again:", last("grown to"), flush=True)
-require(done is not None and last("image kept") is not None, "second unload/stage cycle failed")
-require(last(f"K / V cache grown to {a.max_context}") is not None, "second KV growth failed")
+require(done is not None and any("image kept" in l for l in fourth), "second unload/stage cycle failed")
+require(any(f"K / V cache grown to {a.max_context}" in l for l in fourth), "second KV growth failed")
 
 # 5) and short again: the second restore cycle (the pinned block reused)
 ids, codes = ids_tokens(tok, 1500, 99)
+mark5 = len(eng.seen)
 toks, done, _ = eng.gen(ids, 64, " temperature=0")
+fifth = eng.seen[mark5:]
 print("REQ5:", done, "| restored2:", last("drafter back"), "| offered:", done and done["offered"], flush=True)
 require(done is not None and done["offered"] > 0, "second short session did not resume drafting")
-require(last("drafter back from host RAM") is not None, "second host-RAM restore failed")
+require(any("drafter back from host RAM" in l for l in fifth), "second host-RAM restore failed")
+require(any(f"shrunk back to the phase's {phase_cap}" in l for l in fifth), "second KV shrink failed")
 
 # 6) return to the cached long session: its snapshot must trigger a grow before stash_take writes KV back
 suffix, _ = ids_tokens(tok, 32, 20064)
 long_again = gib_again + long_answer_again + suffix[:1]
+mark6 = len(eng.seen)
 toks, done, mid = eng.gen(long_again, 64, " temperature=0")
+sixth = eng.seen[mark6:]
 print("REQ6 cached-long:", done, "| growth:", last(f"K / V cache grown to {a.max_context}"), flush=True)
 require(done is not None, "cached long session failed after restore")
 require(done["cached"] >= len(gib), "long session did not resume from its full prompt prefix in session cache")
-require(last(f"K / V cache grown to {a.max_context}") is not None, "cached long session did not grow KV before restore")
+require(any(f"K / V cache grown to {a.max_context}" in l for l in sixth),
+        "cached long session did not grow KV before restore")
 
 # 7) answers sane after all cycles? a NIAH check
 ids, codes = ids_tokens(tok, 2048, 123)
